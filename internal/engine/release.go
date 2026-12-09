@@ -5,57 +5,66 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"perco-meal/internal/store"
 )
 
-const morningKey = "morning_release" // kv: JSON MorningResult of the last run
+const releaseKeyPrefix = "release:" // kv: JSON ReleaseResult of the last run per configured time, "release:06:50"
 
-// MorningResult is the stored outcome of the morning release.
-type MorningResult struct {
-	Day      string   `json:"day"` // "2026-12-10": runs once a day
+// ReleaseResult is the stored outcome of one scheduled release.
+type ReleaseResult struct {
+	Time     string   `json:"time"` // configured time of day, "06:50"
+	Due      string   `json:"due"`  // the moment it was due, "2026-12-10 06:50:00"
 	RanAt    string   `json:"ran_at"`
 	Released []string `json:"released"` // unblocked by this run
 	Failed   []string `json:"failed"`   // the service's blocks it could not lift: "ФИО: причина"
 	Operator int      `json:"operator"` // blocked by people in PERCo: left alone
 }
 
-// MorningReleaseTick lifts, once a day at blocking.morning_release (06:50) or as soon as the service is up after
-// that, every block the service placed itself: open rows of its journal and people PERCo shows blocked whose last
-// block event was logged under the service's login (left over from a lost database or a crash). Blocks set by
-// people in PERCo are only counted. A block for a meal window still open now is left to end on its own.
-// It waits for the controller link: nothing is written to PERCo while the controller is offline.
-func (b *Blocker) MorningReleaseTick(ctx context.Context) error {
-	hm := b.cfg.Blocking.MorningRelease
-	if hm == "" || b.cfg.Blocking.ForceOff {
+// ReleaseTick lifts, at each of blocking.release_times (06:50, 11:50, 18:30: shortly before breakfast, lunch and
+// dinner), every block the service placed itself: open rows of its journal and people PERCo shows blocked whose
+// last block event was logged under the service's login (left over from a lost database or a crash). Blocks set
+// by people in PERCo are only counted. A block for a meal window still open now is left to end on its own.
+// A time missed while the PC was off runs as soon as the service is back; of several missed times only the
+// latest runs, since it covers the earlier ones. It waits for the controller link: nothing is written to PERCo
+// while the controller is offline.
+func (b *Blocker) ReleaseTick(ctx context.Context) error {
+	if len(b.cfg.Blocking.ReleaseTimes) == 0 || b.cfg.Blocking.ForceOff {
 		return nil // force_off: this copy must not write to PERCo at all
 	}
 	now := b.now()
-	due, ok := b.dueToday(hm, now)
-	if !ok || now.Before(due) {
+	hm, due, ok := "", time.Time{}, false
+	for _, t := range b.cfg.Blocking.ReleaseTimes {
+		d, valid := b.dueToday(t, now)
+		if valid && !now.Before(d) && (!ok || d.After(due)) {
+			hm, due, ok = t, d, true
+		}
+	}
+	if !ok {
 		return nil
 	}
-	day := now.Format("2006-01-02")
-	if last, ok := b.MorningResult(); ok && last.Day == day {
+	dueTS := due.Format("2006-01-02 15:04:05")
+	if last, ok := b.ReleaseResult(hm); ok && last.Due == dueTS {
 		return nil
 	}
 	if !b.linkUp(ctx) {
 		return nil // retried every 30 s
 	}
-	return b.runMorning(ctx, hm, day)
+	return b.runRelease(ctx, hm, dueTS)
 }
 
-// MorningResult returns the last stored morning release.
-func (b *Blocker) MorningResult() (MorningResult, bool) {
-	var res MorningResult
-	raw := b.st.GetKV(morningKey)
+// ReleaseResult returns the last stored release at the configured time hm.
+func (b *Blocker) ReleaseResult(hm string) (ReleaseResult, bool) {
+	var res ReleaseResult
+	raw := b.st.GetKV(releaseKeyPrefix + hm)
 	if raw == "" || json.Unmarshal([]byte(raw), &res) != nil {
-		return MorningResult{}, false
+		return ReleaseResult{}, false
 	}
 	return res, true
 }
 
-func (b *Blocker) runMorning(ctx context.Context, hm, day string) error {
+func (b *Blocker) runRelease(ctx context.Context, hm, dueTS string) error {
 	people, err := b.api.BlockedStaff(ctx)
 	if err != nil {
 		return fmt.Errorf("список заблокированных: %w", err) // nothing done yet: retried next tick
@@ -66,8 +75,9 @@ func (b *Blocker) runMorning(ctx context.Context, hm, day string) error {
 	if err != nil {
 		return err
 	}
-	res := MorningResult{Day: day, RanAt: b.nowTS(), Released: []string{}, Failed: []string{}}
-	why := "утреннее снятие " + hm
+	res := ReleaseResult{Time: hm, Due: dueTS, RanAt: b.nowTS(), Released: []string{}, Failed: []string{}}
+	why := "плановое снятие " + hm
+	day := dueTS[:10]
 	now := b.now()
 	owned := map[int64]bool{}
 	for i := range open {
@@ -106,7 +116,7 @@ func (b *Blocker) runMorning(ctx context.Context, hm, day string) error {
 		name := b.personName(p)
 		if err := b.unblockStray(ctx, p.ID); err != nil {
 			res.Failed = append(res.Failed, name+": "+err.Error())
-			b.log.Printf("утреннее снятие: %s: %v", name, err)
+			b.log.Printf("плановое снятие %s: %s: %v", hm, name, err)
 			continue
 		}
 		res.Released = append(res.Released, name)
@@ -118,13 +128,13 @@ func (b *Blocker) runMorning(ctx context.Context, hm, day string) error {
 		b.markUnsettled()
 	}
 	raw, _ := json.Marshal(res)
-	b.st.SetKV(morningKey, string(raw))
+	b.st.SetKV(releaseKeyPrefix+hm, string(raw))
 	summary := fmt.Sprintf("снято %d, ошибок %d, блокировок операторов не тронуто %d", len(res.Released), len(res.Failed), res.Operator)
 	if len(res.Released) > 0 {
 		summary += ": " + nameList(res.Released)
 	}
-	b.st.Audit(res.RanAt, "service", "morning-release", hm+" "+summary)
-	b.log.Printf("утреннее снятие блокировок %s: %s", hm, summary)
+	b.st.Audit(res.RanAt, "service", "scheduled-release", hm+" "+summary)
+	b.log.Printf("плановое снятие блокировок %s: %s", hm, summary)
 	b.notify()
 	return nil
 }
@@ -149,12 +159,18 @@ func (b *Blocker) unblockStray(ctx context.Context, id int64) error {
 	return nil
 }
 
-// morningWarning reports today's morning release when it could not lift everything.
-func (b *Blocker) morningWarning() string {
-	res, ok := b.MorningResult()
-	if !ok || res.Day != b.now().Format("2006-01-02") || len(res.Failed) == 0 {
+// releaseWarning reports today's latest scheduled release when it could not lift everything.
+func (b *Blocker) releaseWarning() string {
+	today := b.now().Format("2006-01-02")
+	var last *ReleaseResult
+	for _, hm := range b.cfg.Blocking.ReleaseTimes {
+		if res, ok := b.ReleaseResult(hm); ok && res.Due[:10] == today && (last == nil || res.RanAt > last.RanAt) {
+			last = &res
+		}
+	}
+	if last == nil || len(last.Failed) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("Утреннее снятие блокировок (%s): не удалось снять %d чел.: %s. Разблокируйте в PERCo.",
-		res.RanAt[11:16], len(res.Failed), strings.Join(res.Failed, "; "))
+	return fmt.Sprintf("Плановое снятие блокировок %s: не удалось снять %d чел.: %s. Разблокируйте в PERCo.",
+		last.Time, len(last.Failed), strings.Join(last.Failed, "; "))
 }

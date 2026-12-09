@@ -569,7 +569,7 @@ func (b *Blocker) Status() (*BlockingStatus, error) {
 		s.Warnings = append(s.Warnings, fmt.Sprintf("Контроллер не на связи с PERCo-Web с %s: проходы по картам и блокировки могут не работать.%s",
 			s.Controller.Since[11:16], withMsg(s.Controller.Message)))
 	}
-	if w := b.morningWarning(); w != "" {
+	if w := b.releaseWarning(); w != "" {
 		s.Warnings = append(s.Warnings, w)
 	}
 	if w := b.foreignWarning(); w != "" {
