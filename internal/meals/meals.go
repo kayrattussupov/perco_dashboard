@@ -4,6 +4,7 @@ package meals
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -135,19 +136,46 @@ func AtFor(ms []Meal, t time.Time, templates []int) string {
 }
 
 // Expand turns a template with several intervals into one window per interval, so each interval
-// allows its own pass: "Ночники" 07:30/18:00/19:10 become keys n1, n2, n3.
+// allows its own pass: "Ночники" 07:30/18:00/19:10 become keys n1, n2, n3. Repeated intervals count
+// once: a PERCo template lists its schedule once per access zone (three canteens, three copies), and
+// each copy must not become a window of its own.
 func Expand(key, name string, templateID int, ivs []Interval) []Meal {
-	if len(ivs) == 1 {
-		return []Meal{{Key: key, Name: name, TemplateID: templateID, Intervals: ivs}}
-	}
 	sorted := slices.Clone(ivs)
-	slices.SortFunc(sorted, func(a, b Interval) int { return a.Begin - b.Begin })
+	slices.SortFunc(sorted, func(a, b Interval) int {
+		if a.Begin != b.Begin {
+			return a.Begin - b.Begin
+		}
+		return a.End - b.End
+	})
+	sorted = slices.Compact(sorted)
+	if len(sorted) == 1 {
+		return []Meal{{Key: key, Name: name, TemplateID: templateID, Intervals: sorted}}
+	}
 	out := make([]Meal, 0, len(sorted))
 	for i, iv := range sorted {
 		out = append(out, Meal{Key: fmt.Sprintf("%s%d", key, i+1), Name: name + " " + FmtSec(iv.Begin),
 			TemplateID: templateID, Intervals: []Interval{iv}})
 	}
 	return out
+}
+
+// Base strips the window number Expand adds: "n2" → "n", "b" → "b".
+func Base(key string) string {
+	return strings.TrimRight(key, "0123456789")
+}
+
+// Rekey finds the current window for a pass stored under a key that no longer exists: windows are
+// numbered by Expand, so the same meal changes its key when its template gains or loses an interval
+// (b1 → b once the duplicate copies are gone). It picks the window of the same meal that holds t in
+// the canteen (0: any canteen) and reports false when there is none, so the old key is kept.
+func Rekey(ms []Meal, key string, t time.Time, canteen int) (string, bool) {
+	base := Base(key)
+	for _, m := range ms {
+		if Base(m.Key) == base && m.Contains(t) && (canteen == 0 || m.In([]int{canteen})) {
+			return m.Key, m.Key != key
+		}
+	}
+	return key, false
 }
 
 // At returns the key of the meal whose window contains t, or "" outside all windows.

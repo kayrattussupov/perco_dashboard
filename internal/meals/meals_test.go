@@ -96,3 +96,50 @@ func TestNextBegin(t *testing.T) {
 		t.Fatalf("adjacent window: %d %v", s, ok)
 	}
 }
+
+// PERCo lists a template's schedule once per access zone: three canteens give three copies of the
+// same interval. Each meal must still be one window, not b1/b2/b3 "Завтрак 07:00" three times.
+func TestExpandMergesRepeatedIntervals(t *testing.T) {
+	breakfast := Interval{25200, 28800}
+	if got := Expand("b", "Завтрак", 3, []Interval{breakfast, breakfast, breakfast}); len(got) != 1 ||
+		got[0].Key != "b" || got[0].Name != "Завтрак" || !slices.Equal(got[0].Intervals, []Interval{breakfast}) {
+		t.Fatalf("three copies of one interval: %+v", got)
+	}
+	morning, evening := Interval{25200, 28800}, Interval{68400, 72000}
+	got := Expand("n", "Ночники", 6, []Interval{morning, evening, morning, evening, morning, evening})
+	if len(got) != 2 || got[0].Key != "n1" || got[0].Name != "Ночники 07:00" ||
+		got[1].Key != "n2" || got[1].Name != "Ночники 19:00" {
+		t.Fatalf("three copies of two intervals: %+v", got)
+	}
+	// Same start, different end: two real windows, not copies.
+	if got := Expand("r", "Рамадан", 7, []Interval{{57600, 61200}, {57600, 62000}}); len(got) != 2 {
+		t.Fatalf("different ends must stay apart: %+v", got)
+	}
+}
+
+// Passes stored under the old copies' keys (b1, n4) move to the window that holds their time.
+func TestRekey(t *testing.T) {
+	ms := append(Expand("b", "Завтрак", 3, []Interval{{25200, 28800}}),
+		Expand("n", "Ночники", 6, []Interval{{25200, 28800}, {68400, 72000}})...)
+	ms[0].Canteens = []int{1}
+	cases := []struct {
+		key     string
+		t       time.Time
+		canteen int
+		want    string
+		moved   bool
+	}{
+		{"b1", at(7, 46, 0), 1, "b", true},
+		{"b3", at(7, 46, 0), 0, "b", true},
+		{"n1", at(7, 10, 0), 0, "n1", false}, // still a window: kept
+		{"n4", at(19, 5, 0), 0, "n2", true},  // old evening copy → the evening window
+		{"b1", at(12, 0, 0), 0, "b1", false}, // no breakfast at noon: keep, never guess
+		{"b1", at(7, 46, 0), 2, "b1", false}, // breakfast window is not in canteen 2
+		{"l1", at(12, 0, 0), 0, "l1", false}, // meal gone from config: keep
+	}
+	for _, c := range cases {
+		if got, moved := Rekey(ms, c.key, c.t, c.canteen); got != c.want || moved != c.moved {
+			t.Errorf("Rekey(%s, %s, %d) = %q, %v; want %q, %v", c.key, c.t.Format("15:04"), c.canteen, got, moved, c.want, c.moved)
+		}
+	}
+}
