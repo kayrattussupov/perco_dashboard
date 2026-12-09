@@ -26,12 +26,10 @@ const (
 
 const (
 	modeKey     = "blocking_mode"
-	releaseLag  = time.Minute      // keep the block a little past the window end
-	releaseLead = 30 * time.Minute // unblock this long before the person's next window starts
-	maxPassAge  = 2 * time.Minute  // older passes are catch-up after downtime: never block on them
-	maxClockGap = 2 * time.Minute  // controller vs. this PC clock; beyond it we do not trust our timing
-	settleWarn  = 5 * time.Minute  // a change PERCo has not delivered to the controller by now is reported
-	heldRecheck = 2 * time.Minute  // how often a block held by an operator is re-read from PERCo
+	maxPassAge  = 2 * time.Minute // older passes are catch-up after downtime: never block on them
+	maxClockGap = 2 * time.Minute // controller vs. this PC clock; beyond it we do not trust our timing
+	settleWarn  = 5 * time.Minute // a change PERCo has not delivered to the controller by now is reported
+	heldRecheck = 2 * time.Minute // how often a block held by an operator is re-read from PERCo
 )
 
 const settleKey = "settle_since" // time of the oldest PERCo write not yet confirmed as delivered to the controller
@@ -57,8 +55,8 @@ type blockAPI interface {
 //   - fail open: any doubt (no link, no meal windows, stale event, clock skew) means no block;
 //   - write-ahead: a block row exists before PERCo is touched, so a crash is recovered on start;
 //   - operator wins: blocks/unblocks done by people in PERCo are never overridden;
-//   - a block is held after the window until the next window of the employee today; with none left it ends
-//     right after the window, so nothing stays blocked overnight (time control refuses outside windows anyway);
+//   - a block ends release_after_minutes (default 5) after the meal window, so nothing stays blocked between
+//     meals or overnight; passes outside windows are not blocked (time control refuses them anyway);
 //   - every service block is released by that time, by max_hours, on start, or by "off".
 type Blocker struct {
 	cfg     *config.Config
@@ -141,51 +139,36 @@ func (b *Blocker) close(r *store.Block, state, note string) {
 	}
 }
 
-// outPrefix marks blocks taken for a pass outside every window of the person; the rest of the key is the
-// start of their next window ("out:11:30"), so each gap blocks once a day. With no window left today there is
-// nothing to hold the person for and no block is taken.
+// outPrefix marked blocks taken for a pass outside every window (older versions). Such passes are no longer
+// blocked; rows with this key that are still open are released at the time already recorded in them.
 const outPrefix = "out:"
 
-// restoreFor returns when a block taken at `at` is released, and the block's key. In a meal window the block is
-// held until 30 minutes before the person's next window (never before this window ends); outside windows, until
-// 30 minutes before the next one. With no later window today a block taken in a window ends right after it
-// (never held overnight, when the service or PERCo may be down) and a pass outside windows is not blocked.
+// restoreFor returns when a block taken at `at` is released, and the block's key. Only a pass inside a meal
+// window is blocked: the block ends release_after_minutes after that window ends, in every canteen alike.
+// If the person's next window starts earlier, the block ends when it starts (never before this window ends),
+// so a block for one window never eats into the next. A pass outside windows is not blocked: the controller's
+// time zones refuse cards there anyway.
 func (b *Blocker) restoreFor(mealKey string, userID int64, at time.Time) (time.Time, string, bool) {
+	if mealKey == "" || strings.HasPrefix(mealKey, outPrefix) {
+		return time.Time{}, "", false
+	}
+	m, ok := meals.FindAt(b.meals(), mealKey, at)
+	if !ok {
+		return time.Time{}, "", false
+	}
+	end, ok := m.EndAt(at)
+	if !ok {
+		return time.Time{}, "", false
+	}
 	day := dayStart(at)
-	from, floor := meals.SecOfDay(at), time.Time{}
-	key := mealKey
-	if strings.HasPrefix(mealKey, outPrefix) || mealKey == "" {
-		key = ""
-	} else {
-		m, ok := meals.FindAt(b.meals(), mealKey, at)
-		if !ok {
-			return time.Time{}, "", false
+	windowEnd := day.Add(time.Duration(end) * time.Second)
+	restore := windowEnd.Add(time.Duration(b.cfg.Blocking.ReleaseAfterMinutes) * time.Minute)
+	if begin, ok := meals.NextBegin(b.meals(), end, b.st.StaffTemplates(userID)); ok {
+		if next := day.Add(time.Duration(begin) * time.Second); next.Before(restore) {
+			restore = next
 		}
-		end, ok := m.EndAt(at)
-		if !ok {
-			return time.Time{}, "", false
-		}
-		from, floor = end, day.Add(time.Duration(end)*time.Second+releaseLag)
 	}
-	var restore time.Time
-	next := 0
-	if begin, ok := meals.NextBegin(b.meals(), from, b.st.StaffTemplates(userID)); ok {
-		restore, next = day.Add(time.Duration(begin)*time.Second-releaseLead), begin
-	} else if floor.IsZero() {
-		return time.Time{}, "", false // outside windows and none left today: nothing to hold them for
-	} else {
-		restore = floor // last window of the day: release right after it
-	}
-	if restore.Before(floor) {
-		restore = floor
-	}
-	if key == "" {
-		key = outPrefix + meals.FmtSec(next)
-	}
-	if strings.HasPrefix(mealKey, outPrefix) {
-		key = mealKey
-	}
-	return restore, key, true
+	return restore, mealKey, true
 }
 
 // OnPass is called for every newly seen pass. It blocks the employee if this is their first pass
@@ -585,6 +568,9 @@ func (b *Blocker) Status() (*BlockingStatus, error) {
 	if s.Controller.State == StateOffline {
 		s.Warnings = append(s.Warnings, fmt.Sprintf("Контроллер не на связи с PERCo-Web с %s: проходы по картам и блокировки могут не работать.%s",
 			s.Controller.Since[11:16], withMsg(s.Controller.Message)))
+	}
+	if w := b.morningWarning(); w != "" {
+		s.Warnings = append(s.Warnings, w)
 	}
 	if w := b.foreignWarning(); w != "" {
 		s.Warnings = append(s.Warnings, w)

@@ -108,6 +108,7 @@ func newRig(t *testing.T, mode string) *rig {
 	t.Cleanup(func() { st.Close() })
 	cfg := &config.Config{}
 	cfg.Blocking.MaxHours = 16
+	cfg.Blocking.ReleaseAfterMinutes = 5
 	cfg.Blocking.AdminPIN = "1234"
 	cfg.Blocking.TestUserIDs = []int64{960}
 	r := &rig{api: &fakePERCo{blocked: map[int64]bool{}, active: map[int64]bool{}}, st: st,
@@ -153,32 +154,50 @@ func (r *rig) state(t *testing.T, user int64) store.Block {
 	return store.Block{}
 }
 
-func TestBlockAndReleaseBeforeNextWindow(t *testing.T) {
+func TestBlockAndReleaseAfterWindow(t *testing.T) {
 	r := newRig(t, ModeOn)
 	r.pass(900)
 	if !r.api.blocked[900] || r.state(t, 900).State != store.BlockActive {
 		t.Fatal("first breakfast pass must block")
 	}
-	if got := r.state(t, 900).RestoreAt; got != "2026-10-12 11:30:00" {
-		t.Fatalf("restore at %s, want next window (lunch 12:00) - 30 min", got)
+	if got := r.state(t, 900).RestoreAt; got != "2026-10-12 08:20:00" {
+		t.Fatalf("restore at %s, want window end 08:15 + 5 min", got)
 	}
-	for _, h := range []int{8, 9, 10} { // window end 08:15 passes: still blocked
-		r.now = time.Date(2026, 10, 12, h, 20, 0, 0, tz)
-		r.tick(t)
-		if !r.api.blocked[900] {
-			t.Fatalf("released at %02d:20, before the next window", h)
-		}
+	r.now = time.Date(2026, 10, 12, 8, 19, 0, 0, tz) // window over, but the 5 minutes are not
+	r.tick(t)
+	if !r.api.blocked[900] {
+		t.Fatal("released before window end + 5 min")
 	}
-	r.now = time.Date(2026, 10, 12, 11, 30, 0, 0, tz)
+	r.now = time.Date(2026, 10, 12, 8, 20, 0, 0, tz)
 	r.tick(t)
 	if r.api.blocked[900] || r.state(t, 900).State != store.BlockReleased {
-		t.Fatal("must be released 30 min before the next window")
+		t.Fatal("must be released 5 min after the window")
 	}
-	// Lunch is a new window: blocked again.
+	// Lunch is a new window: blocked again, until 13:30 + 5 min.
 	r.now = time.Date(2026, 10, 12, 12, 10, 0, 0, tz)
 	r.pass(900)
 	if !r.api.blocked[900] {
 		t.Fatal("first lunch pass must block")
+	}
+	bs, _ := r.st.BlocksOfDay("2026-10-12")
+	lunch := ""
+	for _, b := range bs {
+		if b.Meal == "l" {
+			lunch = b.RestoreAt
+		}
+	}
+	if lunch != "2026-10-12 13:35:00" {
+		t.Fatalf("lunch restore at %q, want 13:35", lunch)
+	}
+}
+
+// release_after_minutes from config.yaml sets the delay.
+func TestReleaseAfterMinutesFromConfig(t *testing.T) {
+	r := newRig(t, ModeOn)
+	r.b.cfg.Blocking.ReleaseAfterMinutes = 10
+	r.pass(900)
+	if got := r.state(t, 900).RestoreAt; got != "2026-10-12 08:25:00" {
+		t.Fatalf("restore at %s, want window end 08:15 + 10 min", got)
 	}
 }
 
@@ -324,92 +343,70 @@ func TestCrashBetweenIntentAndBlock(t *testing.T) {
 }
 
 // After the last window of the day nothing stays blocked overnight: if the PC is off at night nobody can lift it.
-func TestReleasedRightAfterLastWindow(t *testing.T) {
+func TestReleasedAfterLastWindow(t *testing.T) {
 	r := newRig(t, ModeOn)
 	r.now = time.Date(2026, 10, 12, 18, 40, 0, 0, tz) // dinner, window 18:30–19:30
 	r.pass(900)
-	if got := r.state(t, 900).RestoreAt; got != "2026-10-12 19:31:00" {
-		t.Fatalf("restore at %s, want window end 19:30 + 1 min", got)
+	if got := r.state(t, 900).RestoreAt; got != "2026-10-12 19:35:00" {
+		t.Fatalf("restore at %s, want window end 19:30 + 5 min", got)
 	}
-	r.now = time.Date(2026, 10, 12, 19, 30, 0, 0, tz)
+	r.now = time.Date(2026, 10, 12, 19, 34, 0, 0, tz)
 	r.tick(t)
 	if !r.api.blocked[900] {
-		t.Fatal("released before the window ended")
+		t.Fatal("released too early")
 	}
-	r.now = time.Date(2026, 10, 12, 19, 31, 0, 0, tz)
+	r.now = time.Date(2026, 10, 12, 19, 35, 0, 0, tz)
 	r.tick(t)
 	if r.api.blocked[900] || r.state(t, 900).State != store.BlockReleased {
-		t.Fatal("must be released right after the last window")
+		t.Fatal("must be released 5 min after the last window")
 	}
 }
 
-// Breakfast-only employee: no later window today, so the block ends right after breakfast, not at midnight.
-func TestBreakfastOnlyReleasedAfterBreakfast(t *testing.T) {
-	r := newRig(t, ModeOn)
-	r.st.UpsertStaff(store.Staff{ID: 900, FIO: "Тест", Templates: []int{3}}, "")
-	r.pass(900)
-	if got := r.state(t, 900).RestoreAt; got != "2026-10-12 08:16:00" {
-		t.Fatalf("restore at %s, want 08:16 (window end 08:15 + 1 min)", got)
+// The release time does not depend on the person's later windows: breakfast is released at 08:20 either way.
+func TestReleaseIgnoresLaterWindows(t *testing.T) {
+	for _, tpl := range [][]int{{3}, {3, 5}, {3, 4, 5}} {
+		r := newRig(t, ModeOn)
+		r.st.UpsertStaff(store.Staff{ID: 900, FIO: "Тест", Templates: tpl}, "")
+		r.pass(900)
+		if got := r.state(t, 900).RestoreAt; got != "2026-10-12 08:20:00" {
+			t.Fatalf("templates %v: restore at %s, want 08:20", tpl, got)
+		}
 	}
 }
 
-func TestNextWindowOnlyAmongOwnTemplates(t *testing.T) {
-	r := newRig(t, ModeOn)
-	// Breakfast (3) and dinner (5) only: no lunch, so the block holds until dinner.
-	r.st.UpsertStaff(store.Staff{ID: 900, FIO: "Тест", Templates: []int{3, 5}}, "")
-	r.pass(900)
-	if got := r.state(t, 900).RestoreAt; got != "2026-10-12 18:00:00" {
-		t.Fatalf("restore at %s, want dinner 18:30 - 30 min", got)
-	}
-}
-
-func TestAdjacentWindowsNeverReleaseInsideWindow(t *testing.T) {
+// A block for one window never eats into the next one: with adjacent windows it ends when the next starts.
+func TestAdjacentWindowsReleaseAtNextStart(t *testing.T) {
 	r := newRig(t, ModeOn)
 	r.b.meals = func() []meals.Meal {
 		return []meals.Meal{
 			{Key: "b", TemplateID: 3, Intervals: []meals.Interval{{Begin: 25500, End: 29700}}},
-			{Key: "l", TemplateID: 4, Intervals: []meals.Interval{{Begin: 29700, End: 48600}}},
+			{Key: "l", TemplateID: 4, Intervals: []meals.Interval{{Begin: 29820, End: 48600}}}, // 08:17
 		}
 	}
 	r.pass(900)
-	if got := r.state(t, 900).RestoreAt; got != "2026-10-12 08:16:00" {
-		t.Fatalf("restore at %s, want window end 08:15 + 1 min (never inside the window)", got)
+	if got := r.state(t, 900).RestoreAt; got != "2026-10-12 08:17:00" {
+		t.Fatalf("restore at %s, want next window start 08:17", got)
 	}
 }
 
-func TestPassOutsideWindowBlocksUntilNextWindow(t *testing.T) {
-	r := newRig(t, ModeOn)
-	r.now = time.Date(2026, 10, 12, 10, 0, 0, 0, tz) // between breakfast and lunch
-	r.pass(900)
-	if !r.api.blocked[900] {
-		t.Fatal("a pass outside any window must block until the next window")
-	}
-	if s := r.state(t, 900); s.RestoreAt != "2026-10-12 11:30:00" || s.Meal != "out:12:00" {
-		t.Fatalf("block %+v, want restore 11:30 key out:12:00", s)
-	}
-	r.now = time.Date(2026, 10, 12, 11, 30, 0, 0, tz)
-	r.tick(t)
-	if r.api.blocked[900] {
-		t.Fatal("must be released 30 min before lunch")
-	}
-	r.pass(900) // 11:30 is outside every window but less than 30 min is left: no new block
-	if r.api.blocked[900] {
-		t.Fatal("no block when the next window is under 30 min away")
+// Outside windows the controller's time zones refuse cards: a pass that got through is only shown, not blocked.
+func TestPassOutsideWindowNotBlocked(t *testing.T) {
+	for _, at := range []time.Time{
+		time.Date(2026, 10, 12, 10, 0, 0, 0, tz),  // between breakfast and lunch
+		time.Date(2026, 10, 12, 11, 45, 0, 0, tz), // just before lunch
+		time.Date(2026, 10, 12, 21, 0, 0, 0, tz),  // after the last window
+	} {
+		r := newRig(t, ModeOn)
+		r.now = at
+		r.pass(900)
+		if r.api.blocked[900] || len(r.api.sets) != 0 {
+			t.Fatalf("%s: a pass outside every window must not block", at.Format("15:04"))
+		}
 	}
 }
 
-func TestPassOutsideWindowAfterLastWindow(t *testing.T) {
-	r := newRig(t, ModeOn)
-	r.now = time.Date(2026, 10, 12, 21, 0, 0, 0, tz)
-	r.pass(900)
-	if r.api.blocked[900] || len(r.api.sets) != 0 {
-		t.Fatal("no window left today: nothing to block for (time control refuses outside windows)")
-	}
-}
-
-func TestPassOutsideWindowOnlyTestUsersInTestMode(t *testing.T) {
+func TestOnlyTestUsersInTestMode(t *testing.T) {
 	r := newRig(t, ModeTest)
-	r.now = time.Date(2026, 10, 12, 10, 0, 0, 0, tz)
 	r.pass(900)
 	r.pass(960)
 	if r.api.blocked[900] || !r.api.blocked[960] {
