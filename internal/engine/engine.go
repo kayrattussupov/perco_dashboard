@@ -135,7 +135,7 @@ func (e *Engine) Run(ctx context.Context) {
 	go e.every(ctx, backupEvery, "резервная копия", e.backupLoop)
 	go e.every(bg, blockedEvery, "заблокированные", e.blocker.BlockedLoop)
 	go e.every(bg, 30*time.Second, "проверки", e.blocker.SelfCheckTick) // a check missed while the PC was off runs at start
-	go e.every(ctx, 30*time.Second, "утреннее снятие блокировок", e.blocker.MorningReleaseTick)
+	go e.every(ctx, 30*time.Second, "плановое снятие блокировок", e.blocker.ReleaseTick)
 	if e.cfg.BackupReset {
 		go e.every(ctx, 20*time.Second, "резервный сброс", e.backupReset)
 	}
