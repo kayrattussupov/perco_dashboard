@@ -72,7 +72,7 @@ func (b *Blocker) CheckResult(hm string) (CheckRecord, bool) {
 // up to checkGrace after the due time, then records the outage as the problem.
 func (b *Blocker) runCheck(ctx context.Context, hm string, due time.Time) {
 	now := b.now()
-	h, herr := b.api.DeviceHealth(ctx, b.cfg.DeviceIDs)
+	h, herr := b.api.DeviceHealth(ctx, b.cfg.AllDeviceIDs())
 	b.noteHealth(h, herr)
 	ready := herr == nil && h.Settled()
 	if !ready && now.Sub(due) < checkGrace {

@@ -17,6 +17,42 @@ type Meal struct {
 	Name       string
 	TemplateID int
 	Intervals  []Interval
+	Canteens   []int // canteens whose meal list has this template; empty means every canteen
+}
+
+// In reports whether the window belongs to one of the canteens.
+func (m Meal) In(canteens []int) bool {
+	if len(m.Canteens) == 0 {
+		return true
+	}
+	for _, c := range m.Canteens {
+		if slices.Contains(canteens, c) {
+			return true
+		}
+	}
+	return false
+}
+
+// For keeps the windows of the given canteens.
+func For(ms []Meal, canteens []int) []Meal {
+	out := make([]Meal, 0, len(ms))
+	for _, m := range ms {
+		if m.In(canteens) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// FindAt returns the window with the given key that contains t. Canteens may run the same meal
+// (same key) on different templates and hours, so the key alone does not pick one window.
+func FindAt(ms []Meal, key string, t time.Time) (Meal, bool) {
+	for _, m := range ms {
+		if m.Key == key && m.Contains(t) {
+			return m, true
+		}
+	}
+	return Find(ms, key)
 }
 
 func SecOfDay(t time.Time) int {

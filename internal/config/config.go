@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -23,16 +24,18 @@ type Config struct {
 		Login    string `yaml:"login"`
 		Password string `yaml:"password"`
 	} `yaml:"perco"`
-	Listen              string `yaml:"listen"`
-	DB                  string `yaml:"db"`
-	UTCOffsetHours      int    `yaml:"utc_offset_hours"`
-	PollSeconds         int    `yaml:"poll_seconds"`
-	StaffRefreshMinutes int    `yaml:"staff_refresh_minutes"`
-	DeviceIDs           []int  `yaml:"device_ids"`
-	Meals               []Meal `yaml:"meals"`
-	PassEventIDs        []int  `yaml:"pass_event_ids"`
-	DenyEventIDs        []int  `yaml:"deny_event_ids"`
-	DoorEventIDs        []int  `yaml:"door_event_ids"`
+	Listen              string    `yaml:"listen"`
+	DB                  string    `yaml:"db"`
+	UTCOffsetHours      int       `yaml:"utc_offset_hours"`
+	PollSeconds         int       `yaml:"poll_seconds"`
+	StaffRefreshMinutes int       `yaml:"staff_refresh_minutes"`
+	DeviceIDs           []int     `yaml:"device_ids"` // single-canteen form; ignored when canteens are set
+	Meals               []Meal    `yaml:"meals"`      // single-canteen form; ignored when canteens are set
+	Canteens            []Canteen `yaml:"canteens"`
+	Users               []User    `yaml:"users"` // empty: no login, everyone sees everything (old behaviour)
+	PassEventIDs        []int     `yaml:"pass_event_ids"`
+	DenyEventIDs        []int     `yaml:"deny_event_ids"`
+	DoorEventIDs        []int     `yaml:"door_event_ids"`
 	ResetMonitor        struct {
 		Enabled         bool  `yaml:"enabled"`
 		EventIDs        []int `yaml:"event_ids"`
@@ -59,6 +62,24 @@ type Blocking struct {
 	MaxHours    float64 `yaml:"max_hours"`     // no block outlives this, even if a meal window is mis-read
 }
 
+// Canteen is one dining room: the readers at its entrance and the PERCo templates that are its meal windows.
+// Meal keys (b, l, d, n, r) mean the same meal in every canteen: one pass per meal is counted plant-wide.
+type Canteen struct {
+	ID        int    `yaml:"id"`
+	Name      string `yaml:"name"`
+	DeviceIDs []int  `yaml:"device_ids"`
+	Meals     []Meal `yaml:"meals"`
+}
+
+// User is a dashboard login. An admin sees every canteen and switches the blocking mode;
+// an operator sees only the listed canteens.
+type User struct {
+	Login        string `yaml:"login"`
+	PasswordHash string `yaml:"password_hash"` // from: perco-meal.exe hash-password
+	Admin        bool   `yaml:"admin"`
+	Canteens     []int  `yaml:"canteens"`
+}
+
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -83,9 +104,6 @@ func Load(path string) (*Config, error) {
 	if c.Perco.URL == "" || c.Perco.Login == "" {
 		return nil, errors.New("config.yaml: perco.url и perco.login обязательны")
 	}
-	if len(c.Meals) == 0 {
-		return nil, errors.New("config.yaml: не задан список meals")
-	}
 	for _, t := range c.SelfCheck.Times {
 		if _, err := time.Parse("15:04", t); err != nil {
 			return nil, fmt.Errorf("config.yaml: selfcheck.times: %q — нужен формат ЧЧ:ММ", t)
@@ -94,10 +112,129 @@ func Load(path string) (*Config, error) {
 	// Protect PERCo from an over-eager config: it hung under one request per second.
 	c.PollSeconds = max(c.PollSeconds, 2)
 	c.StaffRefreshMinutes = max(c.StaffRefreshMinutes, 30)
-	if len(c.DeviceIDs) == 0 {
-		return nil, errors.New("config.yaml: не задан device_ids")
+	if err := c.validate(); err != nil {
+		return nil, fmt.Errorf("config.yaml: %w", err)
 	}
 	return c, nil
+}
+
+func (c *Config) validate() error {
+	if len(c.Canteens) == 0 {
+		if len(c.Meals) == 0 {
+			return errors.New("не задан список meals")
+		}
+		if len(c.DeviceIDs) == 0 {
+			return errors.New("не задан device_ids")
+		}
+		c.Canteens = c.AllCanteens()
+	}
+	ids := map[int]bool{}
+	devs := map[int]int{}
+	mealName := map[string]string{}
+	for _, cn := range c.Canteens {
+		if cn.ID <= 0 || ids[cn.ID] {
+			return fmt.Errorf("canteens: id %d — нужен уникальный положительный номер", cn.ID)
+		}
+		ids[cn.ID] = true
+		if cn.Name == "" {
+			return fmt.Errorf("canteens: у столовой %d не задано name", cn.ID)
+		}
+		if len(cn.DeviceIDs) == 0 {
+			return fmt.Errorf("canteens: у «%s» не задан device_ids", cn.Name)
+		}
+		if len(cn.Meals) == 0 {
+			return fmt.Errorf("canteens: у «%s» не задан список meals", cn.Name)
+		}
+		for _, d := range cn.DeviceIDs {
+			if other, dup := devs[d]; dup {
+				return fmt.Errorf("canteens: устройство %d указано и в столовой %d, и в %d", d, other, cn.ID)
+			}
+			devs[d] = cn.ID
+		}
+		for _, m := range cn.Meals {
+			if m.Key == "" || m.TemplateID == 0 {
+				return fmt.Errorf("canteens: у «%s» приём пищи без key или template_id", cn.Name)
+			}
+			if n, ok := mealName[m.Key]; ok && n != m.Name {
+				return fmt.Errorf("canteens: ключ %q назван и «%s», и «%s» — один ключ должен означать один приём пищи во всех столовых", m.Key, n, m.Name)
+			}
+			mealName[m.Key] = m.Name
+		}
+	}
+	logins := map[string]bool{}
+	for _, u := range c.Users {
+		if u.Login == "" || logins[u.Login] {
+			return fmt.Errorf("users: логин %q пустой или повторяется", u.Login)
+		}
+		logins[u.Login] = true
+		if u.PasswordHash == "" {
+			return fmt.Errorf("users: у %s не задан password_hash (perco-meal.exe hash-password)", u.Login)
+		}
+		if !u.Admin && len(u.Canteens) == 0 {
+			return fmt.Errorf("users: у %s не указаны canteens", u.Login)
+		}
+		for _, id := range u.Canteens {
+			if !ids[id] {
+				return fmt.Errorf("users: у %s указана несуществующая столовая %d", u.Login, id)
+			}
+		}
+	}
+	return nil
+}
+
+// AllCanteens returns the configured canteens, or one canteen built from the old top-level
+// device_ids and meals when none are configured.
+func (c *Config) AllCanteens() []Canteen {
+	if len(c.Canteens) > 0 {
+		return c.Canteens
+	}
+	return []Canteen{{ID: 1, Name: "Столовая", DeviceIDs: c.DeviceIDs, Meals: c.Meals}}
+}
+
+// AllDeviceIDs lists the readers of every canteen.
+func (c *Config) AllDeviceIDs() []int {
+	var out []int
+	for _, cn := range c.AllCanteens() {
+		out = append(out, cn.DeviceIDs...)
+	}
+	return out
+}
+
+// CanteenOf returns the canteen whose entrance the device is, or 0.
+func (c *Config) CanteenOf(deviceID int) int {
+	for _, cn := range c.AllCanteens() {
+		if slices.Contains(cn.DeviceIDs, deviceID) {
+			return cn.ID
+		}
+	}
+	return 0
+}
+
+// CanteenIDs lists the ids of every canteen in config order.
+func (c *Config) CanteenIDs() []int {
+	var out []int
+	for _, cn := range c.AllCanteens() {
+		out = append(out, cn.ID)
+	}
+	return out
+}
+
+// User finds a dashboard login.
+func (c *Config) User(login string) (User, bool) {
+	for _, u := range c.Users {
+		if u.Login == login {
+			return u, true
+		}
+	}
+	return User{}, false
+}
+
+// Allowed returns the canteens the user may see.
+func (c *Config) Allowed(u User) []int {
+	if u.Admin {
+		return c.CanteenIDs()
+	}
+	return u.Canteens
 }
 
 // Location is the PERCo server time zone; event time labels are in it.

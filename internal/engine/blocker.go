@@ -157,7 +157,7 @@ func (b *Blocker) restoreFor(mealKey string, userID int64, at time.Time) (time.T
 	if strings.HasPrefix(mealKey, outPrefix) || mealKey == "" {
 		key = ""
 	} else {
-		m, ok := meals.Find(b.meals(), mealKey)
+		m, ok := meals.FindAt(b.meals(), mealKey, at)
 		if !ok {
 			return time.Time{}, "", false
 		}
@@ -224,7 +224,7 @@ func (b *Blocker) OnPass(ctx context.Context, ev store.Event, passAt time.Time) 
 	defer b.mu.Unlock()
 	r := store.Block{UserID: ev.UserID, FIO: ev.FIO, Day: ev.Day, Meal: key, State: store.BlockPending,
 		PassEventID: ev.ID, CreatedAt: b.nowTS(), RestoreAt: restore.Format(perco.TimeLayout),
-		Deadline: deadline.Format(perco.TimeLayout)}
+		Deadline: deadline.Format(perco.TimeLayout), Canteen: b.cfg.CanteenOf(ev.DeviceID)}
 	id, err := b.st.CreateBlock(r)
 	if errors.Is(err, store.ErrBlockExists) {
 		return // already handled this window (also: an operator unblocked them — do not block again)
@@ -341,7 +341,7 @@ func (b *Blocker) checkSettled(ctx context.Context) {
 	if err != nil || !h.Connected || h.Pending > 0 {
 		return
 	}
-	h, err = b.api.DeviceHealth(ctx, b.cfg.DeviceIDs)
+	h, err = b.api.DeviceHealth(ctx, b.cfg.AllDeviceIDs())
 	b.noteHealth(h, err)
 	if err == nil && h.Settled() {
 		b.st.SetKV(settleKey, "")
@@ -519,6 +519,8 @@ type BlockingStatus struct {
 	Controller ControllerStatus `json:"controller"`
 	// Blocked is everyone blocked in PERCo at this moment, whoever blocked them.
 	Blocked BlockedNow `json:"blocked_now"`
+	// CanteenNames names Block.Canteen: blocks are plant-wide, so every user sees all of them.
+	CanteenNames map[int]string `json:"canteen_names"`
 }
 
 func (b *Blocker) Status() (*BlockingStatus, error) {
@@ -531,7 +533,10 @@ func (b *Blocker) Status() (*BlockingStatus, error) {
 		return nil, err
 	}
 	s := &BlockingStatus{Mode: b.Mode(), Effective: b.EffectiveMode(), ForceOff: b.cfg.Blocking.ForceOff,
-		PINSet: b.cfg.Blocking.AdminPIN != "", Warnings: []string{}, Open: open, Today: today}
+		PINSet: b.cfg.Blocking.AdminPIN != "", Warnings: []string{}, Open: open, Today: today, CanteenNames: map[int]string{}}
+	for _, c := range b.cfg.AllCanteens() {
+		s.CanteenNames[c.ID] = c.Name
+	}
 	if s.Open == nil {
 		s.Open = []store.Block{}
 	}

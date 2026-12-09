@@ -21,13 +21,65 @@ import (
 //go:embed static
 var static embed.FS
 
-func Handler(e *engine.Engine, lg *log.Logger) http.Handler {
-	mux := http.NewServeMux()
+func Handler(e *engine.Engine, lg *log.Logger) (http.Handler, error) {
+	secret, err := e.SessionSecret()
+	if err != nil {
+		return nil, fmt.Errorf("ключ сессий: %w", err)
+	}
+	cfg := e.Config()
+	au := &auth{cfg: cfg, secret: secret, now: time.Now}
+
+	root := http.NewServeMux()
 	sub, _ := fs.Sub(static, "static")
-	mux.Handle("GET /", http.FileServerFS(sub))
+	root.Handle("GET /", http.FileServerFS(sub))
+
+	loginGuard := newPINGuard()
+	root.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
+		ip := clientIP(r)
+		if !loginGuard.allowed(ip) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Слишком много неверных попыток. Подождите минуту."})
+			return
+		}
+		var body struct{ Login, Password string }
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "неверный запрос"})
+			return
+		}
+		u, ok := cfg.User(strings.TrimSpace(body.Login))
+		if !ok || !CheckPassword(u.PasswordHash, body.Password) {
+			loginGuard.fail(ip)
+			lg.Printf("неверный вход %q с %s", body.Login, ip)
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Неверный логин или пароль"})
+			return
+		}
+		loginGuard.reset(ip)
+		lg.Printf("вход %s с %s", u.Login, ip)
+		http.SetCookie(w, au.cookie(u))
+		writeJSON(w, http.StatusOK, map[string]string{"result": "ok"})
+	})
+	root.HandleFunc("POST /api/logout", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		writeJSON(w, http.StatusOK, map[string]string{"result": "ok"})
+	})
+
+	mux := http.NewServeMux() // everything here needs a session
+	protected := au.require(mux)
+	root.Handle("GET /api/", protected) // per method: a bare "/api/" would clash with "GET /"
+	root.Handle("POST /api/", protected)
+
+	mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) {
+		u := userOf(r)
+		writeJSON(w, http.StatusOK, map[string]any{"login": u.Login, "admin": u.Admin, "auth": au.enabled(),
+			"canteens": e.CanteensOut(cfg.Allowed(u))})
+	})
 
 	mux.HandleFunc("GET /api/today", func(w http.ResponseWriter, r *http.Request) {
-		t, err := e.Today()
+		ids, err := au.canteens(r)
+		if err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+			return
+		}
+		t, err := e.Today(ids)
 		if err != nil {
 			lg.Printf("today: %v", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -123,21 +175,32 @@ func Handler(e *engine.Engine, lg *log.Logger) http.Handler {
 				return
 			}
 			guard.reset(ip)
-			h(w, r, "дашборд "+ip, body)
+			h(w, r, actor(r), body)
 		}
 	}
-	mux.HandleFunc("POST /api/blocking/mode", admin(func(w http.ResponseWriter, r *http.Request, actor string, body map[string]string) {
+	// adminOnly keeps plant-wide switches (blocking mode, release everyone) for admins: operators of one
+	// canteen must not change how every canteen works.
+	adminOnly := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !userOf(r).Admin {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "Доступно только администратору"})
+				return
+			}
+			h(w, r)
+		}
+	}
+	mux.HandleFunc("POST /api/blocking/mode", adminOnly(admin(func(w http.ResponseWriter, r *http.Request, actor string, body map[string]string) {
 		rel, failed, err := bl.SetMode(r.Context(), body["mode"], actor)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]int{"released": rel, "failed": failed})
-	}))
-	mux.HandleFunc("POST /api/blocking/release-all", admin(func(w http.ResponseWriter, r *http.Request, actor string, _ map[string]string) {
+	})))
+	mux.HandleFunc("POST /api/blocking/release-all", adminOnly(admin(func(w http.ResponseWriter, r *http.Request, actor string, _ map[string]string) {
 		rel, failed := bl.ReleaseAll(r.Context(), actor, "снять все")
 		writeJSON(w, http.StatusOK, map[string]int{"released": rel, "failed": failed})
-	}))
+	})))
 	mux.HandleFunc("POST /api/blocking/release/{id}", admin(func(w http.ResponseWriter, r *http.Request, actor string, _ map[string]string) {
 		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 		if err := bl.ReleaseOne(r.Context(), id, actor); err != nil {
@@ -157,17 +220,32 @@ func Handler(e *engine.Engine, lg *log.Logger) http.Handler {
 		if to == "" {
 			to = now.Format("2006-01-02")
 		}
-		rows, ms, err := e.Report(from, to)
+		ids, err := au.canteens(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		rows, ms, err := e.Report(from, to, ids)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		multi := len(cfg.AllCanteens()) > 1
+		name := fmt.Sprintf("pitanie_%s_%s", from, to)
+		if multi && len(ids) < len(cfg.AllCanteens()) {
+			for _, id := range ids {
+				name += "_" + strconv.Itoa(id)
+			}
+		}
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="pitanie_%s_%s.csv"`, from, to))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.csv"`, name))
 		w.Write([]byte("\xEF\xBB\xBF")) // BOM so Excel opens UTF-8 correctly
 		cw := csv.NewWriter(w)
 		cw.Comma = ';'
 		head := []string{"Дата", "Сотрудник", "Подразделение"}
+		if multi {
+			head = []string{"Дата", "Столовая", "Сотрудник", "Подразделение"}
+		}
 		for _, m := range ms {
 			head = append(head, m.Name)
 		}
@@ -175,6 +253,9 @@ func Handler(e *engine.Engine, lg *log.Logger) http.Handler {
 		cw.Write(head)
 		for _, r := range rows {
 			rec := []string{r.Day, r.FIO, r.Division}
+			if multi {
+				rec = []string{r.Day, r.Canteen, r.FIO, r.Division}
+			}
 			for _, m := range ms {
 				rec = append(rec, strconv.Itoa(r.Passes[m.Key]))
 			}
@@ -183,5 +264,5 @@ func Handler(e *engine.Engine, lg *log.Logger) http.Handler {
 		}
 		cw.Flush()
 	})
-	return mux
+	return root, nil
 }

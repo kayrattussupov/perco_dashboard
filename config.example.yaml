@@ -1,6 +1,6 @@
 # Скопируйте в config.yaml рядом с perco-meal.exe и заполните пароль.
 perco:
-  url: http://192.168.1.106
+  url: http://192.168.1.104
   login: meal-service        # отдельный оператор PERCo, достаточно прав на чтение
   password: "ЗАМЕНИТЕ"
 
@@ -21,6 +21,29 @@ meals:
   - {key: d, name: Ужин,    template_id: 5}
   - {key: n, name: Ночники, template_id: 6}
   - {key: r, name: Рамадан, template_id: 7}
+
+# Несколько столовых: вместо device_ids и meals выше задайте список canteens (см. README, «Несколько столовых»).
+# Ключ приёма пищи (b, l, d, n, r) означает одно и то же во всех столовых: один проход на приём пищи по всему заводу.
+# canteens:
+#   - id: 1
+#     name: Столовая №1
+#     device_ids: [2]
+#     meals:
+#       - {key: b, name: Завтрак, template_id: 3}
+#       - {key: l, name: Обед,    template_id: 4}
+#   - id: 2
+#     name: Столовая №2
+#     device_ids: [10]                       # ID считывателя из PERCo-Web
+#     meals:
+#       - {key: b, name: Завтрак, template_id: 13}
+#       - {key: l, name: Обед,    template_id: 14}
+
+# Пользователи дашборда. Пока список пуст, вход не нужен и все видят всё.
+# Хэш пароля: perco-meal.exe hash-password
+# users:
+#   - {login: admin, password_hash: "pbkdf2$...", admin: true}       # все столовые, режим блокировки
+#   - {login: user1, password_hash: "pbkdf2$...", canteens: [1]}
+#   - {login: user2, password_hash: "pbkdf2$...", canteens: [2, 3]}
 
 pass_event_ids: [17]         # «Проход по идентификатору»
 deny_event_ids: []           # дополнительные коды отказа; основные (8, 264, 273, 520, 529, 776, 785) встроены

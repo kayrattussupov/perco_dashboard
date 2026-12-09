@@ -5,6 +5,8 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -74,6 +76,26 @@ func (e *Engine) Now() time.Time { return time.Now().In(e.loc) }
 func (e *Engine) Photo(id int64) (string, error) { return e.st.Photo(id) }
 
 func (e *Engine) Blocker() *Blocker { return e.blocker }
+
+func (e *Engine) Config() *config.Config { return e.cfg }
+
+// SessionSecret is the key that signs dashboard logins. It is made once and kept in the database, so
+// sessions survive a service restart.
+func (e *Engine) SessionSecret() ([]byte, error) {
+	if s, err := hex.DecodeString(e.st.GetKV(sessionSecretKey)); err == nil && len(s) >= 32 {
+		return s, nil
+	}
+	s := make([]byte, 32)
+	if _, err := rand.Read(s); err != nil {
+		return nil, err
+	}
+	if err := e.st.SetKV(sessionSecretKey, hex.EncodeToString(s)); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+const sessionSecretKey = "session_secret"
 
 // healthy means the PERCo link is up and meal windows are known — the precondition for blocking.
 func (e *Engine) healthy() bool {
@@ -279,7 +301,7 @@ func (e *Engine) classify(ev perco.Event) string {
 	if ev.EventNameID == evStaffBlocked || ev.EventNameID == evStaffUnblocked {
 		return store.KindStaffOp
 	}
-	if ev.DeviceID == nil || !slices.Contains(c.DeviceIDs, *ev.DeviceID) {
+	if ev.DeviceID == nil || !slices.Contains(c.AllDeviceIDs(), *ev.DeviceID) {
 		return ""
 	}
 	name := strings.ToLower(ev.EventName)
@@ -313,7 +335,13 @@ func (e *Engine) handle(ctx context.Context, ev perco.Event) (bool, error) {
 	if ev.UserID != nil {
 		se.UserID = *ev.UserID
 	}
-	se.Meal = meals.AtFor(e.Meals(), t, e.st.StaffTemplates(se.UserID))
+	ms := e.Meals()
+	if ev.DeviceID != nil {
+		if cn := e.cfg.CanteenOf(*ev.DeviceID); cn != 0 {
+			ms = meals.For(ms, []int{cn}) // the windows of the canteen the person walked into
+		}
+	}
+	se.Meal = meals.AtFor(ms, t, e.st.StaffTemplates(se.UserID))
 	if ev.FIO != nil {
 		se.FIO = strings.Join(strings.Fields(*ev.FIO), " ")
 	}
@@ -342,9 +370,36 @@ func (e *Engine) handle(ctx context.Context, ev perco.Event) (bool, error) {
 	return true, nil
 }
 
+// MealsFor returns the meal windows of the given canteens.
+func (e *Engine) MealsFor(canteens []int) []meals.Meal { return meals.For(e.Meals(), canteens) }
+
+// canteenMeal is one configured meal with every canteen that lists it: canteens sharing a PERCo
+// template share its windows, and the template is read once.
+type canteenMeal struct {
+	config.Meal
+	canteens []int
+}
+
+func (e *Engine) configMeals() []canteenMeal {
+	var out []canteenMeal
+	for _, cn := range e.cfg.AllCanteens() {
+	next:
+		for _, m := range cn.Meals {
+			for i := range out {
+				if out[i].Meal == m {
+					out[i].canteens = append(out[i].canteens, cn.ID)
+					continue next
+				}
+			}
+			out = append(out, canteenMeal{Meal: m, canteens: []int{cn.ID}})
+		}
+	}
+	return out
+}
+
 func (e *Engine) loadMeals(ctx context.Context) error {
 	var ms []meals.Meal
-	for _, cm := range e.cfg.Meals {
+	for _, cm := range e.configMeals() {
 		var ivs []meals.Interval
 		sids, err := e.pc.TemplateSchedules(ctx, cm.TemplateID)
 		if err != nil {
@@ -362,12 +417,15 @@ func (e *Engine) loadMeals(ctx context.Context) error {
 		if len(ivs) == 0 {
 			continue
 		}
-		ms = append(ms, meals.Expand(cm.Key, cm.Name, cm.TemplateID, ivs)...)
+		for _, m := range meals.Expand(cm.Key, cm.Name, cm.TemplateID, ivs) {
+			m.Canteens = cm.canteens
+			ms = append(ms, m)
+		}
 	}
 	raw, _ := json.Marshal(ms)
 	e.mu.Lock()
 	changed := !slices.EqualFunc(ms, e.meals, func(a, b meals.Meal) bool {
-		return a.Key == b.Key && slices.Equal(a.Intervals, b.Intervals)
+		return a.Key == b.Key && slices.Equal(a.Intervals, b.Intervals) && slices.Equal(a.Canteens, b.Canteens)
 	})
 	e.meals = ms
 	e.mu.Unlock()
@@ -472,7 +530,7 @@ func (e *Engine) backupReset(ctx context.Context) error {
 		if e.st.GetKV(key) != "" {
 			continue
 		}
-		for _, dev := range e.cfg.DeviceIDs {
+		for _, dev := range e.devicesOf(m) {
 			if err := e.pc.ResetAntipass(ctx, dev); err != nil {
 				return fmt.Errorf("устройство %d: %w", dev, err)
 			}
@@ -481,6 +539,17 @@ func (e *Engine) backupReset(ctx context.Context) error {
 		e.log.Printf("резервный сброс зональности перед «%s» отправлен", m.Name)
 	}
 	return nil
+}
+
+// devicesOf lists the readers of the canteens that run the window.
+func (e *Engine) devicesOf(m meals.Meal) []int {
+	var out []int
+	for _, cn := range e.cfg.AllCanteens() {
+		if m.In([]int{cn.ID}) {
+			out = append(out, cn.DeviceIDs...)
+		}
+	}
+	return out
 }
 
 func (e *Engine) resetSeen(windowStart, until time.Time) bool {

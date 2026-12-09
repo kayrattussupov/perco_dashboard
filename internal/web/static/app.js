@@ -9,6 +9,8 @@ let staffById = new Map();
 let lastSeenId = 0;      // newest event id already rendered
 let view = "a";
 let lastSwipeAt = 0;
+let ME = null;           // /api/me: who is signed in and which canteens they may see
+let canteenSel = "";     // "" = every allowed canteen, else one canteen id
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -23,6 +25,10 @@ function plural(n, one, few, many) {
 const passWord = n => plural(n, "проход", "прохода", "проходов");
 const mealName = k => (D.meals.find(m => m.key === k) || {}).name || "вне окна питания";
 const mealCls = k => "meal-" + (k ? k[0] : "x"); // n1/n2/n3 share the colour of "n"
+// With several canteens on screen each pass says where it was.
+const multiView = () => D && D.canteens.length > 1;
+const canteenName = id => (D && D.canteens.find(c => c.id === id) || {}).name || "";
+const canteenTag = e => multiView() && e.canteen ? `<span class="cn">${esc(canteenName(e.canteen))}</span> · ` : "";
 // Russian case forms: "на завтраке" / "на завтрак"; other windows are quoted by name.
 const onMeal = k => ({b: "на завтраке", l: "на обеде", d: "на ужине"}[k] || `в окне «${mealName(k)}»`);
 const toMeal = k => ({b: "на завтрак", l: "на обед", d: "на ужин"}[k] || `в окне «${mealName(k)}»`);
@@ -126,7 +132,7 @@ function rA(flash) {
   if (!last) c.innerHTML = '<div class="state idle">Ожидание прохода по карте</div>';
   else {
     const p = who(last), v = verdict(last);
-    c.innerHTML = `<div class="state ${v.cls}">${esc(v.text)}</div>
+    c.innerHTML = `<div class="state ${v.cls}">${canteenTag(last)}${esc(v.text)}</div>
       <div class="person">${avatar(p)}<div><p class="pname">${esc(p.fio)}</p><p class="prole">${role(p)}</p>
       <p class="prole">Шаблон: ${tplText(p)}</p>${regNote(same(swipes(), last)) ? `<p class="prole">${esc(regNote(same(swipes(), last)))}</p>` : ""}</div></div>
       <div class="big"><div class="mono ${v.cls === "warn" || v.cls === "lost" ? v.cls : ""}">${v.n}</div><span>${esc(v.label)}</span></div>${chips(same(swipes(), last))}`;
@@ -151,7 +157,7 @@ function rB() {
   const p = who(last), v = verdict(last);
   k.className = "kiosk " + (v.cls === "idle" ? "" : v.cls);
   k.innerHTML = `<div><div class="verdict">${esc(v.text)}</div>${avatar(p)}
-    <p class="kname">${esc(p.fio)}</p><p class="krole">${role(p) || "&nbsp;"}${regNote(same(swipes(), last)) ? "<br>" + esc(regNote(same(swipes(), last))) : ""}</p>
+    <p class="kname">${esc(p.fio)}</p><p class="krole">${canteenTag(last)}${role(p) || "&nbsp;"}${regNote(same(swipes(), last)) ? "<br>" + esc(regNote(same(swipes(), last))) : ""}</p>
     <div class="kn">${v.n}</div><div class="klbl">${esc(v.label)}</div><div>${chips(same(swipes(), last))}</div></div>`;
 }
 
@@ -170,7 +176,7 @@ function rC(newIds) {
     const p = who(e), cls = unknownCard(e) ? "unknown" : lostCard(e) ? "lost" : "";
     const where = p.card ? `карта № ${esc(p.card)}` : `${esc(p.dep)}${p.dep ? " · " : ""}<span class="${mealCls(e.meal)}">${esc(mealName(e.meal))}</span>`;
     return `<div class="ev ${cls} ${newIds.has(e.id) ? "new" : ""}"><div class="tm">${hms(e.ts)}</div>${avatar(p)}
-      <div><div class="who">${esc(p.fio)}</div><div class="dep">${where}</div></div>
+      <div><div class="who">${esc(p.fio)}</div><div class="dep">${canteenTag(e)}${where}</div></div>
       ${badge(e)}</div>`;
   }).join("") || '<div class="empty">С 00:00 проходов ещё не было.</div>';
 
@@ -225,7 +231,8 @@ async function load() {
   if (loading) { again = true; return; }
   loading = true;
   try {
-    const r = await fetch("/api/today", {cache: "no-store"});
+    const r = await fetch("/api/today" + canteenQuery(), {cache: "no-store"});
+    if (r.status === 401) { showLogin(); return; }
     if (!r.ok) throw new Error(r.status);
     const rb = await fetch("/api/blocking", {cache: "no-store"});
     BL = rb.ok ? await rb.json() : null;
@@ -238,6 +245,7 @@ async function load() {
     lastSeenId = D.events.reduce((m, e) => Math.max(m, e.id), lastSeenId);
     renderAll(newIds);
     renderBlocking();
+    document.title = D.canteens.map(c => c.name).join(", ") || "Столовая";
     $("dot").classList.toggle("bad", D.alerts.length > 0);
   } catch (err) {
     $("dot").classList.add("bad");
@@ -281,11 +289,14 @@ function renderBlocking() {
   renderLink();
   const pill = $("blkPill"), panel = $("blkPanel");
   if (!BL) { pill.textContent = "Блокировка: ?"; panel.innerHTML = ""; return; }
-  pill.className = "pill " + BL.effective + (BL.force_off ? " forced" : "");
+  const admin = !ME || ME.admin;
+  pill.className = "pill " + BL.effective + (BL.force_off ? " forced" : "") + (admin ? "" : " static");
   pill.textContent = `Блокировка: ${MODE_TEXT[BL.effective]}`;
-  pill.title = BL.force_off ? "Отключено в config.yaml (blocking.force_off)" : "Блокировка повторных проходов — нажмите, чтобы изменить";
+  pill.title = BL.force_off ? "Отключено в config.yaml (blocking.force_off)"
+    : admin ? "Блокировка повторных проходов — нажмите, чтобы изменить" : "Блокировка действует во всех столовых; режим меняет администратор";
+  const names = BL.canteen_names || {}, manyCanteens = Object.keys(names).length > 1;
   const rows = BL.open.map(b => `<div class="row"><span><b>${esc(person(b.user_id, b.fio).fio)}</b><br>
-      <small><span class="${mealCls(b.meal)}">${esc(mealName(b.meal))}</span> · ${esc(STATE_TEXT[b.state] || b.state)}${b.state === "blocked" ? " до " + b.restore_at.slice(11, 16) : ""}${b.note ? " · " + esc(b.note) : ""}</small>
+      <small>${manyCanteens && names[b.canteen] ? `<span class="cn">${esc(names[b.canteen])}</span> · ` : ""}<span class="${mealCls(b.meal)}">${esc(mealName(b.meal))}</span> · ${esc(STATE_TEXT[b.state] || b.state)}${b.state === "blocked" ? " до " + b.restore_at.slice(11, 16) : ""}${b.note ? " · " + esc(b.note) : ""}</small>
       ${b.last_error ? `<div class="err">Не снимается: ${esc(b.last_error)} (попыток: ${b.attempts})</div>` : ""}</span>
       <button class="mini" data-release="${b.id}">Разблокировать</button></div>`).join("");
   const done = BL.today.filter(b => b.state === "released").length;
@@ -295,7 +306,7 @@ function renderBlocking() {
     ? `<div><small>в PERCo на ${esc(bn.checked_at.slice(11, 19))} · службой: ${bn.service} · вручную: ${bn.manual}${bn.error ? " · данные устарели: " + esc(bn.error) : ""}</small></div>
        ${bn.manual ? `<div class="err">Вручную: ${bn.names.map(esc).join(", ")}</div>` : ""}`
     : `<div><small>${bn && bn.error ? "Нет данных PERCo: " + esc(bn.error) : "Данные PERCo загружаются…"}</small></div>`;
-  panel.innerHTML = `<h3><span>Заблокировано сейчас — <b class="blk-total ${total > 0 ? "some" : ""}">${total}</b></span><button class="mini" data-release="all" title="Снять все блокировки, поставленные службой (нужен PIN)">Разблокировать всех</button></h3>
+  panel.innerHTML = `<h3><span>Заблокировано сейчас — <b class="blk-total ${total > 0 ? "some" : ""}">${total}</b></span>${admin ? '<button class="mini" data-release="all" title="Снять все блокировки, поставленные службой (нужен PIN)">Разблокировать всех</button>' : ""}</h3>
     ${sub}
     ${rows || `<small>${BL.effective === "off" ? "Блокировка выключена — работает старый метод, PERCo не меняется." : "Сейчас никто не заблокирован."}</small>`}
     ${done ? `<div style="margin-top:8px"><small>Сегодня снято по расписанию: ${done}</small></div>` : ""}`;
@@ -326,7 +337,7 @@ document.querySelectorAll("#dlgModes button").forEach(x => x.onclick = () => {
   dlgMode = x.dataset.mode;
   document.querySelectorAll("#dlgModes button").forEach(y => y.classList.toggle("sel", y === x));
 });
-$("blkPill").onclick = () => openDialog("mode");
+$("blkPill").onclick = () => { if (!ME || ME.admin) openDialog("mode"); };
 $("dlgCancel").onclick = () => $("dlg").close();
 $("dlgPin").onkeydown = ev => { if (ev.key === "Enter") $("dlgOk").click(); };
 $("dlgOk").onclick = async () => {
@@ -352,8 +363,6 @@ function tick() {
   if (D && view === "b") rB(); // drop back to idle after KIOSK_IDLE_MS
 }
 setInterval(tick, 1000); tick();
-setInterval(load, 60000); // window changes and day rollover even without events
-new EventSource("/api/stream").onmessage = () => load();
 
 // ---- Service health: data freshness, load on PERCo, local disk and backup ----
 async function loadHealth() {
@@ -380,6 +389,70 @@ function renderHealth() {
     <div class="row"><span>Свободно на диске</span><b>${SH.disk_free_gb < 0 ? "—" : SH.disk_free_gb.toFixed(1) + " ГБ"}</b></div>
     <div class="row"><span>Резервная копия</span><b>${SH.backup_at ? esc(SH.backup_at.slice(0, 16)) : "ещё нет"}</b></div>`;
 }
-loadHealth();
-setInterval(loadHealth, 10000);
-load();
+
+// ---- Sign-in and the canteen switch ----
+const canteenQuery = () => canteenSel ? "?canteen=" + canteenSel : "";
+function showLogin() {
+  $("login").hidden = false;
+  $("loginUser").focus();
+}
+$("loginForm").onsubmit = async ev => {
+  ev.preventDefault();
+  const msg = $("loginMsg");
+  msg.textContent = "";
+  try {
+    const r = await fetch("/api/login", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({login: $("loginUser").value, password: $("loginPass").value})});
+    if (!r.ok) { msg.textContent = (await r.json()).error || "Ошибка входа"; return; }
+    location.reload(); // start clean under the new user
+  } catch { msg.textContent = "Нет связи со службой"; }
+};
+async function logout() {
+  try { localStorage.removeItem("canteen"); } catch {}
+  await fetch("/api/logout", {method: "POST"}).catch(() => {});
+  location.reload();
+}
+
+// The choice comes from ?canteen= (the entrance board is opened with it), else the last choice on this PC.
+function pickCanteen() {
+  const ids = ME.canteens.map(c => String(c.id));
+  let want = new URLSearchParams(location.search).get("canteen");
+  if (want === null) { try { want = localStorage.getItem("canteen"); } catch { want = null; } }
+  canteenSel = ids.length > 1 && ids.includes(want) ? want : "";
+}
+function setCanteen(id) {
+  canteenSel = id;
+  try { localStorage.setItem("canteen", id); } catch {}
+  const q = new URLSearchParams(location.search);
+  if (id) q.set("canteen", id); else q.delete("canteen");
+  const qs = q.toString();
+  history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
+  lastSeenId = 0; // another canteen: nothing on screen is "new"
+  renderCanteens();
+  load();
+}
+function renderCanteens() {
+  const box = $("canteens"), cs = ME.canteens;
+  box.innerHTML = cs.length < 2 ? "" : [...cs.map(c => [String(c.id), c.name]), ["", cs.length === 2 ? "Обе" : "Все"]]
+    .map(([id, name]) => `<button data-canteen="${id}" aria-pressed="${id === canteenSel}">${esc(name)}</button>`).join("");
+  box.querySelectorAll("button").forEach(b => b.onclick = () => setCanteen(b.dataset.canteen));
+  $("report").href = "/api/report.csv" + canteenQuery();
+  $("whoami").innerHTML = ME.auth ? `${esc(ME.login)} <button class="btn" id="logout">Выйти</button>` : "";
+  if (ME.auth) $("logout").onclick = logout;
+}
+
+async function start() {
+  let r;
+  try { r = await fetch("/api/me", {cache: "no-store"}); } catch { setTimeout(start, 3000); return; }
+  if (r.status === 401) { showLogin(); return; }
+  if (!r.ok) { setTimeout(start, 3000); return; }
+  ME = await r.json();
+  pickCanteen();
+  renderCanteens();
+  setInterval(load, 60000); // window changes and day rollover even without events
+  new EventSource("/api/stream").onmessage = () => load();
+  loadHealth();
+  setInterval(loadHealth, 10000);
+  load();
+}
+start();
