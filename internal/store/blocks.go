@@ -161,6 +161,17 @@ func (s *Store) OperatorActions(userID int64, sinceTS, self string) ([]OperatorA
 	return out, rows.Err()
 }
 
+// LastStaffOp returns the latest block/unblock event for a user, whoever did it.
+func (s *Store) LastStaffOp(userID int64) (OperatorAction, bool, error) {
+	var a OperatorAction
+	err := s.db.QueryRow(`SELECT code, ts, actor FROM events WHERE kind=? AND user_id=? ORDER BY ts DESC, id DESC LIMIT 1`,
+		KindStaffOp, userID).Scan(&a.Code, &a.TS, &a.Actor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OperatorAction{}, false, nil
+	}
+	return a, err == nil, err
+}
+
 // RecordWrite notes, before the request, that this service is about to set is_block for an employee.
 func (s *Store) RecordWrite(ts string, userID int64, blocked bool) error {
 	_, err := s.db.Exec(`INSERT INTO own_writes(ts,user_id,blocked) VALUES(?,?,?)`, ts, userID, blocked)

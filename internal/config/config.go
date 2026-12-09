@@ -60,6 +60,11 @@ type Blocking struct {
 	AdminPIN    string  `yaml:"admin_pin"`     // required for mode changes and manual unblocks
 	TestUserIDs []int64 `yaml:"test_user_ids"` // employees blocked in "test" mode
 	MaxHours    float64 `yaml:"max_hours"`     // no block outlives this, even if a meal window is mis-read
+	// ReleaseAfterMinutes is how long after the end of the meal window a block is released.
+	ReleaseAfterMinutes int `yaml:"release_after_minutes"`
+	// MorningRelease ("HH:MM", empty disables) is when, every morning before breakfast, the service lifts every
+	// block it placed itself, so nobody starts the day blocked by a leftover. Operators' blocks are left alone.
+	MorningRelease string `yaml:"morning_release"`
 }
 
 // Canteen is one dining room: the readers at its entrance and the PERCo templates that are its meal windows.
@@ -96,13 +101,25 @@ func Load(path string) (*Config, error) {
 	}
 	c.ResetMonitor.LookbackMinutes = 90
 	c.Blocking.MaxHours = 16
+	c.Blocking.MorningRelease = "06:50"
 	c.SelfCheck.Enabled = true
-	c.SelfCheck.Times = []string{"20:05", "06:30", "06:45"}
+	c.SelfCheck.Times = []string{"20:10", "06:30", "06:45"}
 	if err := yaml.Unmarshal(raw, c); err != nil {
 		return nil, fmt.Errorf("config.yaml: %w", err)
 	}
 	if c.Perco.URL == "" || c.Perco.Login == "" {
 		return nil, errors.New("config.yaml: perco.url и perco.login обязательны")
+	}
+	if c.Blocking.ReleaseAfterMinutes <= 0 {
+		c.Blocking.ReleaseAfterMinutes = 5
+	}
+	if c.Blocking.ReleaseAfterMinutes > 60 {
+		return nil, errors.New("config.yaml: blocking.release_after_minutes — не больше 60")
+	}
+	if hm := c.Blocking.MorningRelease; hm != "" {
+		if _, err := time.Parse("15:04", hm); err != nil {
+			return nil, fmt.Errorf("config.yaml: blocking.morning_release: %q — нужен формат ЧЧ:ММ", hm)
+		}
 	}
 	for _, t := range c.SelfCheck.Times {
 		if _, err := time.Parse("15:04", t); err != nil {
