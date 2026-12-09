@@ -20,8 +20,14 @@ type MealOut struct {
 
 type EventOut struct {
 	store.Event
-	Seq    int  `json:"seq"`    // n-th pass of this person in this meal window
-	Repeat bool `json:"repeat"` // second+ pass in a window, or a controller denial
+	Seq     int  `json:"seq"`     // n-th pass of this person in this meal window, counted over every canteen
+	Repeat  bool `json:"repeat"`  // second+ pass in a window, or a controller denial
+	Canteen int  `json:"canteen"` // canteen of the reader
+}
+
+type CanteenOut struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
 }
 
 type StaffOut struct {
@@ -30,13 +36,68 @@ type StaffOut struct {
 }
 
 type Today struct {
-	Now     string     `json:"now"`
-	Day     string     `json:"day"`
-	Current string     `json:"current"` // key of the meal window open now, "" otherwise
-	Meals   []MealOut  `json:"meals"`
-	Events  []EventOut `json:"events"`
-	Staff   []StaffOut `json:"staff"`
-	Alerts  []string   `json:"alerts"`
+	Now      string       `json:"now"`
+	Day      string       `json:"day"`
+	Current  string       `json:"current"` // key of the meal window open now, "" otherwise
+	Meals    []MealOut    `json:"meals"`
+	Events   []EventOut   `json:"events"`
+	Staff    []StaffOut   `json:"staff"`
+	Alerts   []string     `json:"alerts"`
+	Canteens []CanteenOut `json:"canteens"` // the canteens this view covers
+}
+
+// CanteensOut names the given canteens in config order.
+func (e *Engine) CanteensOut(ids []int) []CanteenOut {
+	out := []CanteenOut{}
+	for _, c := range e.cfg.AllCanteens() {
+		if slices.Contains(ids, c.ID) {
+			out = append(out, CanteenOut{ID: c.ID, Name: c.Name})
+		}
+	}
+	return out
+}
+
+// mealsOut lists windows once per key: canteens may run the same meal on different templates,
+// and the view shows the meal with the widest hours.
+func mealsOut(ms []meals.Meal) []MealOut {
+	out := []MealOut{}
+	at := map[string]int{}
+	for _, m := range ms {
+		b, en, ok := m.Span()
+		i, seen := at[m.Key]
+		if !seen {
+			at[m.Key] = len(out)
+			mo := MealOut{Key: m.Key, Name: m.Name}
+			if ok {
+				mo.Begin, mo.End = meals.FmtSec(b), meals.FmtSec(en)
+			}
+			out = append(out, mo)
+			continue
+		}
+		if ok {
+			if out[i].Begin == "" || meals.FmtSec(b) < out[i].Begin {
+				out[i].Begin = meals.FmtSec(b)
+			}
+			if meals.FmtSec(en) > out[i].End {
+				out[i].End = meals.FmtSec(en)
+			}
+		}
+	}
+	return out
+}
+
+// annotateIn numbers passes over every canteen — the limit is one pass per meal plant-wide, so a
+// lunch in №2 after a lunch in №1 is a repeat — and keeps the events of the given canteens.
+func (e *Engine) annotateIn(evs []store.Event, canteens []int) []EventOut {
+	all := Annotate(evs)
+	out := all[:0]
+	for _, o := range all {
+		o.Canteen = e.cfg.CanteenOf(o.DeviceID)
+		if slices.Contains(canteens, o.Canteen) {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 // Annotate numbers passes per (person, day, meal) and flags repeats. Events must be time-ordered.
@@ -61,20 +122,19 @@ func Annotate(evs []store.Event) []EventOut {
 	return out
 }
 
-func (e *Engine) Today() (*Today, error) {
+// Today builds the live view of the given canteens (nil: every canteen).
+func (e *Engine) Today(canteens []int) (*Today, error) {
+	if canteens == nil {
+		canteens = e.cfg.CanteenIDs()
+	}
 	now := e.Now()
 	day := now.Format("2006-01-02")
-	ms := e.Meals()
+	ms := e.MealsFor(canteens)
 	t := &Today{Now: now.Format(perco.TimeLayout), Day: day, Current: meals.At(ms, now), Alerts: []string{},
-		Meals: []MealOut{}, Staff: []StaffOut{}} // never null in JSON: a fresh install with PERCo down must still render
+		Meals: mealsOut(ms), Staff: []StaffOut{}, Canteens: e.CanteensOut(canteens)} // never null in JSON: a fresh install with PERCo down must still render
 	tplMeal := map[int][]string{} // one template can give several windows (Ночники: n1, n2, n3)
 	for _, m := range ms {
 		tplMeal[m.TemplateID] = append(tplMeal[m.TemplateID], m.Key)
-		mo := MealOut{Key: m.Key, Name: m.Name}
-		if b, en, ok := m.Span(); ok {
-			mo.Begin, mo.End = meals.FmtSec(b), meals.FmtSec(en)
-		}
-		t.Meals = append(t.Meals, mo)
 	}
 
 	evs, err := e.st.Events(day, day)
@@ -87,10 +147,10 @@ func (e *Engine) Today() (*Today, error) {
 			shown = append(shown, ev)
 		}
 	}
-	t.Events = Annotate(shown)
+	t.Events = e.annotateIn(shown, canteens)
 
 	inEvents := map[int64]bool{}
-	for _, ev := range shown {
+	for _, ev := range t.Events {
 		inEvents[ev.UserID] = true
 	}
 	all, err := e.st.AllStaff()
@@ -101,7 +161,7 @@ func (e *Engine) Today() (*Today, error) {
 		so := StaffOut{Staff: s, Meals: []string{}}
 		for _, id := range s.Templates {
 			for _, k := range tplMeal[id] {
-				if !slices.Contains(so.Meals, k) {
+				if !slices.Contains(so.Meals, k) { // tplMeal holds only the shown canteens' templates
 					so.Meals = append(so.Meals, k)
 				}
 			}
@@ -134,6 +194,7 @@ func (e *Engine) Today() (*Today, error) {
 
 type ReportRow struct {
 	Day      string
+	Canteen  string
 	FIO      string
 	Division string
 	Passes   map[string]int // meal key → passes
@@ -142,8 +203,15 @@ type ReportRow struct {
 	Denied   int
 }
 
-// Report aggregates passes per person per day for [fromDay, toDay].
-func (e *Engine) Report(fromDay, toDay string) ([]ReportRow, []MealOut, error) {
+// Report aggregates passes per person, day and canteen for [fromDay, toDay] in the given canteens (nil: all).
+func (e *Engine) Report(fromDay, toDay string, canteens []int) ([]ReportRow, []MealOut, error) {
+	if canteens == nil {
+		canteens = e.cfg.CanteenIDs()
+	}
+	names := map[int]string{}
+	for _, c := range e.CanteensOut(canteens) {
+		names[c.ID] = c.Name
+	}
 	evs, err := e.st.Events(fromDay, toDay)
 	if err != nil {
 		return nil, nil, err
@@ -157,14 +225,14 @@ func (e *Engine) Report(fromDay, toDay string) ([]ReportRow, []MealOut, error) {
 		div[s.ID] = s.Division
 	}
 	rows := map[string]*ReportRow{}
-	for _, o := range Annotate(evs) {
+	for _, o := range e.annotateIn(evs, canteens) {
 		if o.Kind != store.KindPass && o.Kind != store.KindDeny || o.UserID == 0 {
 			continue // an unregistered card has no person to report on
 		}
-		k := fmt.Sprintf("%s|%d", o.Day, o.UserID)
+		k := fmt.Sprintf("%s|%d|%d", o.Day, o.UserID, o.Canteen)
 		r := rows[k]
 		if r == nil {
-			r = &ReportRow{Day: o.Day, FIO: o.FIO, Division: div[o.UserID], Passes: map[string]int{}}
+			r = &ReportRow{Day: o.Day, Canteen: names[o.Canteen], FIO: o.FIO, Division: div[o.UserID], Passes: map[string]int{}}
 			rows[k] = r
 		}
 		switch {
@@ -187,11 +255,10 @@ func (e *Engine) Report(fromDay, toDay string) ([]ReportRow, []MealOut, error) {
 		if out[i].Day != out[j].Day {
 			return out[i].Day < out[j].Day
 		}
-		return out[i].FIO < out[j].FIO
+		if out[i].FIO != out[j].FIO {
+			return out[i].FIO < out[j].FIO
+		}
+		return out[i].Canteen < out[j].Canteen
 	})
-	var mo []MealOut
-	for _, m := range e.Meals() {
-		mo = append(mo, MealOut{Key: m.Key, Name: m.Name})
-	}
-	return out, mo, nil
+	return out, mealsOut(e.MealsFor(canteens)), nil
 }

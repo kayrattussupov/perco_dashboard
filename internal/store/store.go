@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 var migrations = []string{
 	`ALTER TABLE events ADD COLUMN actor TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE events ADD COLUMN card TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE blocks ADD COLUMN canteen INTEGER NOT NULL DEFAULT 0`,
 }
 
 type Store struct {

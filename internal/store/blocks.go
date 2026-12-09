@@ -69,6 +69,7 @@ type Block struct {
 	Attempts    int    `json:"attempts"`
 	NextTry     string `json:"-"`
 	LastError   string `json:"last_error"`
+	Canteen     int    `json:"canteen"` // where the pass that caused the block was; the block itself stops the card everywhere
 }
 
 // ErrBlockExists means this employee already has a block row for this meal today.
@@ -76,8 +77,8 @@ var ErrBlockExists = errors.New("block already recorded for this meal")
 
 // CreateBlock records the intent to block; at most one row per (user, day, meal).
 func (s *Store) CreateBlock(b Block) (int64, error) {
-	r, err := s.db.Exec(`INSERT OR IGNORE INTO blocks(user_id,fio,day,meal,state,pass_event_id,created_at,restore_at,deadline)
-		VALUES(?,?,?,?,?,?,?,?,?)`, b.UserID, b.FIO, b.Day, b.Meal, b.State, b.PassEventID, b.CreatedAt, b.RestoreAt, b.Deadline)
+	r, err := s.db.Exec(`INSERT OR IGNORE INTO blocks(user_id,fio,day,meal,state,pass_event_id,created_at,restore_at,deadline,canteen)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`, b.UserID, b.FIO, b.Day, b.Meal, b.State, b.PassEventID, b.CreatedAt, b.RestoreAt, b.Deadline, b.Canteen)
 	if err != nil {
 		return 0, err
 	}
@@ -94,7 +95,7 @@ func (s *Store) UpdateBlock(b Block) error {
 	return err
 }
 
-const blockCols = `id,user_id,fio,day,meal,state,pass_event_id,created_at,blocked_at,restore_at,deadline,closed_at,note,attempts,next_try,last_error`
+const blockCols = `id,user_id,fio,day,meal,state,pass_event_id,created_at,blocked_at,restore_at,deadline,closed_at,note,attempts,next_try,last_error,canteen`
 
 func scanBlocks(rows *sql.Rows, err error) ([]Block, error) {
 	if err != nil {
@@ -105,7 +106,7 @@ func scanBlocks(rows *sql.Rows, err error) ([]Block, error) {
 	for rows.Next() {
 		var b Block
 		if err := rows.Scan(&b.ID, &b.UserID, &b.FIO, &b.Day, &b.Meal, &b.State, &b.PassEventID, &b.CreatedAt, &b.BlockedAt,
-			&b.RestoreAt, &b.Deadline, &b.ClosedAt, &b.Note, &b.Attempts, &b.NextTry, &b.LastError); err != nil {
+			&b.RestoreAt, &b.Deadline, &b.ClosedAt, &b.Note, &b.Attempts, &b.NextTry, &b.LastError, &b.Canteen); err != nil {
 			return nil, err
 		}
 		out = append(out, b)

@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,7 +51,13 @@ func (p *program) Start(service.Service) error {
 	p.cancel, p.done = cancel, make(chan struct{})
 
 	eng := engine.New(cfg, perco.New(cfg.Perco.URL, cfg.Perco.Login, cfg.Perco.Password), st, p.lg)
-	srv := &http.Server{Addr: cfg.Listen, Handler: web.Handler(eng, p.lg), ReadHeaderTimeout: 10 * time.Second}
+	h, err := web.Handler(eng, p.lg)
+	if err != nil {
+		cancel()
+		st.Close()
+		return err
+	}
+	srv := &http.Server{Addr: cfg.Listen, Handler: h, ReadHeaderTimeout: 10 * time.Second}
 
 	go func() {
 		defer close(p.done)
@@ -109,6 +117,9 @@ func main() {
 	}
 	lg := log.New(out, "", log.LstdFlags)
 
+	if flag.Arg(0) == "hash-password" {
+		os.Exit(hashPassword())
+	}
 	if flag.Arg(0) == "unblock-all" {
 		os.Exit(unblockAll(abs, lg))
 	}
@@ -136,6 +147,25 @@ func main() {
 		lg.Printf("ошибка: %v", err)
 		os.Exit(1)
 	}
+}
+
+// hashPassword prints the password_hash for a dashboard user in config.yaml. The password is read from
+// standard input so it does not stay in the shell history.
+func hashPassword() int {
+	fmt.Fprint(os.Stderr, "Пароль: ")
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	pw := strings.TrimRight(line, "\r\n")
+	if pw == "" {
+		fmt.Fprintln(os.Stderr, "пустой пароль", err)
+		return 1
+	}
+	h, err := web.HashPassword(pw)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Println(h)
+	return 0
 }
 
 // unblockAll is the emergency exit: switch blocking off and unblock everyone the service blocked.

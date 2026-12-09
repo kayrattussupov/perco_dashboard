@@ -185,6 +185,21 @@ dialog input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid va
 .dlg-actions .primary{background:var(--steel);color:var(--panel);border-color:var(--steel)}
 .dlg-msg{min-height:20px;font-size:14px;margin-bottom:8px}
 .dlg-msg.bad{color:var(--warn)} .dlg-msg.good{color:var(--ok)}
+.canteens{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.canteens:empty{display:none}
+.canteens button{border:0;border-right:1px solid var(--line);background:transparent;color:var(--ink);padding:7px 12px;font:inherit;font-size:14px;font-weight:600;cursor:pointer}
+.canteens button:last-child{border-right:0}
+.canteens button[aria-pressed="true"]{background:var(--steel);color:var(--panel)}
+.who-am-i{display:flex;gap:8px;align-items:center;color:var(--muted);font-size:14px}
+.who-am-i:empty{display:none}
+.cn{color:var(--steel);font-weight:600}
+.login{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;background:var(--bg);padding:16px}
+.login[hidden]{display:none}
+.login form{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px;width:100%;max-width:340px;display:grid;gap:12px}
+.login h2{margin:0 0 4px;font-size:20px}
+.login input{border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;background:var(--soft);color:var(--ink)}
+.login button{border:1px solid var(--steel);border-radius:10px;padding:10px;font:inherit;font-weight:600;cursor:pointer;background:var(--steel);color:var(--panel)}
+.login .dlg-msg{margin:0}
 </style>
 </head>
 <body>
@@ -197,11 +212,13 @@ dialog input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid va
     <button class="tab" role="tab" data-v="d" aria-selected="false">По приёмам пищи</button>
   </div>
   <div class="tools">
+    <div class="canteens" id="canteens" role="group" aria-label="Столовая"></div>
     <span class="window" id="window"></span>
     <span class="pill static" id="prcPill" title="Состояние связи PERCo-Web с контроллером">PERCo: …</span>
     <button class="pill" id="blkPill" title="Блокировка повторных проходов — нажмите, чтобы изменить">Блокировка: …</button>
     <a class="btn" id="report" href="/api/report.csv" title="Проходы за текущий месяц, CSV для Excel">Отчёт за месяц</a>
     <span><span class="dot" id="dot"></span><span class="mono" id="clock" style="font-size:18px">--:--</span></span>
+    <span class="who-am-i" id="whoami"></span>
   </div>
 </div>
 
@@ -237,6 +254,16 @@ dialog input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid va
   <div class="board" id="board"></div>
   <div class="notyet" id="notyet"></div>
 </section>
+
+<div class="login" id="login" hidden>
+  <form id="loginForm">
+    <h2>Учёт питания — вход</h2>
+    <input id="loginUser" name="username" autocomplete="username" placeholder="Логин" aria-label="Логин" required>
+    <input id="loginPass" name="password" type="password" autocomplete="current-password" placeholder="Пароль" aria-label="Пароль" required>
+    <div class="dlg-msg bad" id="loginMsg"></div>
+    <button type="submit">Войти</button>
+  </form>
+</div>
 
 <dialog id="dlg">
   <h3 id="dlgTitle">Блокировка повторных проходов</h3>

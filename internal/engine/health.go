@@ -58,7 +58,7 @@ func (b *Blocker) HealthLoop(ctx context.Context) error {
 	full := b.now().Sub(b.health.errorsAt) >= errorsEvery
 	b.hmu.Unlock()
 	if full {
-		h, err := b.api.DeviceHealth(ctx, b.cfg.DeviceIDs)
+		h, err := b.api.DeviceHealth(ctx, b.cfg.AllDeviceIDs())
 		if ctx.Err() == nil {
 			b.noteHealth(h, err)
 		}
