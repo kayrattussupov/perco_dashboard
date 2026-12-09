@@ -114,7 +114,22 @@ func (e *Engine) Meals() []meals.Meal {
 func (e *Engine) Run(ctx context.Context) {
 	bg := perco.Background(ctx) // reads that may wait: the smaller request budget, never ahead of passes
 	go e.every(bg, time.Duration(e.cfg.StaffRefreshMinutes)*time.Minute, "сотрудники", e.syncStaff)
-	go e.every(bg, 10*time.Minute, "окна питания", e.loadMeals)
+	// Windows first, ahead of the staff sync on the background budget: a pass read before its windows
+	// are known is stored outside every window for good.
+	first := e.loadMeals(ctx)
+	if first != nil {
+		e.log.Printf("окна питания: %v", first)
+	}
+	go func() {
+		if first == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Minute):
+			}
+		}
+		e.every(bg, 10*time.Minute, "окна питания", e.loadMeals)
+	}()
 	go e.every(ctx, 15*time.Second, "блокировки", e.blocker.Tick)    // first run at start: recover after downtime
 	go e.every(ctx, healthEvery, "контроллер", e.blocker.HealthLoop) // shown in the header; also feeds the write gate
 	go e.every(ctx, backupEvery, "резервная копия", e.backupLoop)
@@ -405,7 +420,8 @@ func (e *Engine) loadMeals(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("шаблон %d: %w", cm.TemplateID, err)
 		}
-		for _, sid := range sids {
+		slices.Sort(sids)
+		for _, sid := range slices.Compact(sids) { // one entry per access zone: the same schedule three times
 			got, err := e.pc.ScheduleIntervals(ctx, sid)
 			if err != nil {
 				return fmt.Errorf("расписание %d: %w", sid, err)
@@ -431,6 +447,7 @@ func (e *Engine) loadMeals(ctx context.Context) error {
 	e.mu.Unlock()
 	if changed {
 		e.st.SetKV("meals", string(raw))
+		e.rekeyStale(ms)
 		for _, m := range ms {
 			if b, en, ok := m.Span(); ok {
 				e.log.Printf("окно %s: %s–%s (шаблон %d)", m.Name, meals.FmtSec(b), meals.FmtSec(en), m.TemplateID)
@@ -439,6 +456,44 @@ func (e *Engine) loadMeals(ctx context.Context) error {
 		e.notify()
 	}
 	return nil
+}
+
+// rekeyStale moves passes stored under keys the windows no longer have — b1 → b once the
+// duplicate copies of a template's schedule are merged — so today's view, the report and the
+// blocks keep finding their window. Only passes whose time falls in a window of the same meal move.
+func (e *Engine) rekeyStale(ms []meals.Meal) {
+	var keys []string
+	for _, m := range ms {
+		if !slices.Contains(keys, m.Key) {
+			keys = append(keys, m.Key)
+		}
+	}
+	evs, err := e.st.EventsWithStaleMeal(keys)
+	if err != nil {
+		e.log.Printf("перенос старых окон: %v", err)
+		return
+	}
+	moves := map[int64]string{}
+	for _, ev := range evs {
+		t, err := time.ParseInLocation(perco.TimeLayout, ev.TS, e.loc)
+		if err != nil {
+			continue
+		}
+		if k, ok := meals.Rekey(ms, ev.Meal, t, e.cfg.CanteenOf(ev.DeviceID)); ok {
+			moves[ev.ID] = k
+		}
+	}
+	if err := e.st.SetEventMeals(moves); err != nil {
+		e.log.Printf("перенос старых окон: %v", err)
+		return
+	}
+	n, err := e.st.RekeyBlocks(keys, outPrefix)
+	if err != nil {
+		e.log.Printf("перенос старых окон в блокировках: %v", err)
+	}
+	if len(moves) > 0 || n > 0 {
+		e.log.Printf("перенос старых окон: событий %d, блокировок %d", len(moves), n)
+	}
 }
 
 func (e *Engine) syncStaff(ctx context.Context) error {

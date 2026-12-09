@@ -81,7 +81,18 @@ function avatar(p) {
   return `<div class="avatar" style="background:${COLORS[p.id % COLORS.length]}">${esc(ini)}</div>`;
 }
 const role = p => [p.pos, p.dep].filter(Boolean).join(", ") + (p.tab ? ` · таб. ${esc(p.tab)}` : "") + (p.card ? `карта № ${esc(p.card)}` : "");
-const tplText = p => p.meals.length ? p.meals.map(k => `<span class="${mealCls(k)}">${esc(mealName(k))}</span>`).join(", ") : "—";
+// The person's windows as tags in meal order: "Завтрак 07:00". A window they already passed in today
+// is filled and ticked; the rest are outlined, so the operator sees what is eaten and what is left.
+const mealLabel = m => m.begin && !m.name.endsWith(m.begin) ? `${m.name} ${m.begin}` : m.name; // Ночники 07:00 has it already
+function tplTags(p, list) {
+  if (!p.meals || !p.meals.length) return '<span class="tpl-none">—</span>';
+  return `<span class="tpls">${p.meals.map(k => {
+    const m = D.meals.find(x => x.key === k) || {name: k, begin: "", end: ""};
+    const pass = list.find(e => e.kind === "pass" && e.meal === k);
+    const title = `${m.name}${m.begin ? ` ${m.begin}–${m.end}` : ""} · ${pass ? "прошёл в " + hm(pass.ts) : "сегодня не проходил"}`;
+    return `<span class="tpl ${mealCls(k)}${pass ? " done" : ""}" title="${esc(title)}">${pass ? "✓ " : ""}${esc(mealLabel(m))}</span>`;
+  }).join("")}</span>`;
+}
 
 const passes = () => D.events.filter(e => e.kind === "pass");
 const swipes = () => D.events.filter(e => e.kind === "pass" || e.kind === "deny");
@@ -134,7 +145,7 @@ function rA(flash) {
     const p = who(last), v = verdict(last);
     c.innerHTML = `<div class="state ${v.cls}">${canteenTag(last)}${esc(v.text)}</div>
       <div class="person">${avatar(p)}<div><p class="pname">${esc(p.fio)}</p><p class="prole">${role(p)}</p>
-      <p class="prole">Шаблон: ${tplText(p)}</p>${regNote(same(swipes(), last)) ? `<p class="prole">${esc(regNote(same(swipes(), last)))}</p>` : ""}</div></div>
+      <p class="prole">Шаблон: ${tplTags(p, same(swipes(), last))}</p>${regNote(same(swipes(), last)) ? `<p class="prole">${esc(regNote(same(swipes(), last)))}</p>` : ""}</div></div>
       <div class="big"><div class="mono ${v.cls === "warn" || v.cls === "lost" ? v.cls : ""}">${v.n}</div><span>${esc(v.label)}</span></div>${chips(same(swipes(), last))}`;
     if (flash) { c.classList.remove("flash"); void c.offsetWidth; c.classList.add("flash"); }
   }
@@ -142,7 +153,7 @@ function rA(flash) {
   $("aRows").innerHTML = grouped().filter(r => !q || r.p.fio.toLowerCase().includes(q) || (r.p.card || "").includes(q)).map(r => {
     const n = r.list.filter(e => e.kind === "pass").length, rep = r.list.some(e => e.repeat && !cardDeny(e));
     return `<tr class="${r.list.some(lostCard) ? "lost" : rep ? "rep" : ""}"><td><b>${esc(r.p.fio)}</b><br><small style="color:var(--muted)">${role(r.p)}</small></td>
-      <td>${tplText(r.p)}</td><td>${chips(r.list)}</td><td class="num ${rep ? "warn" : ""}">${n}</td></tr>`;
+      <td>${tplTags(r.p, r.list)}</td><td>${chips(r.list)}</td><td class="num ${rep ? "warn" : ""}">${n}</td></tr>`;
   }).join("") || `<tr><td colspan="4" style="color:var(--muted)">${q ? "Никого не найдено." : "С 00:00 проходов ещё не было."}</td></tr>`;
 }
 
