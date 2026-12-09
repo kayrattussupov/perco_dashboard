@@ -144,9 +144,11 @@ func TestReportByCanteen(t *testing.T) {
 
 func TestRestoreForPicksWindowOfThePass(t *testing.T) {
 	e := newCanteensEngine(t)
+	e.cfg.Blocking.ReleaseAfterMinutes = 5
 	at := time.Date(2026, 12, 1, 9, 30, 0, 0, e.loc) // only canteen 2 breakfast is open
 	restore, key, ok := e.blocker.restoreFor("b", 901, at)
-	if !ok || key != "b" || restore.Hour() != 10 {
+	// Canteen 2 breakfast ends at 10:00: released at 10:05, not after canteen 1 breakfast (09:00).
+	if !ok || key != "b" || restore.Format("15:04") != "10:05" {
 		t.Fatalf("restoreFor: %v %q %v", restore, key, ok)
 	}
 }
