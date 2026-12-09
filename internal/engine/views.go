@@ -86,6 +86,20 @@ func mealsOut(ms []meals.Meal) []MealOut {
 	return out
 }
 
+// staffMeals lists the window keys a person holds, each once and in config order (Завтрак, Обед,
+// Ужин, ...), whatever order PERCo lists their templates in. ms holds only the shown canteens'
+// windows; one template can give several (Ночники: n1, n2), and canteens sharing a template give
+// the same key again.
+func staffMeals(ms []meals.Meal, templates []int) []string {
+	out := []string{}
+	for _, m := range ms {
+		if slices.Contains(templates, m.TemplateID) && !slices.Contains(out, m.Key) {
+			out = append(out, m.Key)
+		}
+	}
+	return out
+}
+
 // annotateIn numbers passes over every canteen — the limit is one pass per meal plant-wide, so a
 // lunch in №2 after a lunch in №1 is a repeat — and keeps the events of the given canteens.
 func (e *Engine) annotateIn(evs []store.Event, canteens []int) []EventOut {
@@ -132,10 +146,6 @@ func (e *Engine) Today(canteens []int) (*Today, error) {
 	ms := e.MealsFor(canteens)
 	t := &Today{Now: now.Format(perco.TimeLayout), Day: day, Current: meals.At(ms, now), Alerts: []string{},
 		Meals: mealsOut(ms), Staff: []StaffOut{}, Canteens: e.CanteensOut(canteens)} // never null in JSON: a fresh install with PERCo down must still render
-	tplMeal := map[int][]string{} // one template can give several windows (Ночники: n1, n2, n3)
-	for _, m := range ms {
-		tplMeal[m.TemplateID] = append(tplMeal[m.TemplateID], m.Key)
-	}
 
 	evs, err := e.st.Events(day, day)
 	if err != nil {
@@ -158,14 +168,7 @@ func (e *Engine) Today(canteens []int) (*Today, error) {
 		return nil, err
 	}
 	for _, s := range all {
-		so := StaffOut{Staff: s, Meals: []string{}}
-		for _, id := range s.Templates {
-			for _, k := range tplMeal[id] {
-				if !slices.Contains(so.Meals, k) { // tplMeal holds only the shown canteens' templates
-					so.Meals = append(so.Meals, k)
-				}
-			}
-		}
+		so := StaffOut{Staff: s, Meals: staffMeals(ms, s.Templates)}
 		if (s.Active && len(so.Meals) > 0) || inEvents[s.ID] {
 			t.Staff = append(t.Staff, so)
 		}
