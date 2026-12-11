@@ -81,15 +81,16 @@ function avatar(p) {
   return `<div class="avatar" style="background:${COLORS[p.id % COLORS.length]}">${esc(ini)}</div>`;
 }
 const role = p => [p.pos, p.dep].filter(Boolean).join(", ") + (p.tab ? ` · таб. ${esc(p.tab)}` : "") + (p.card ? `карта № ${esc(p.card)}` : "");
-// Windows the person actually passed in today, as tags in meal order: "Завтрак 07:00". Windows of
-// their template they skipped are not shown.
+// The person's windows as tags in meal order: "Завтрак 07:00". A window they already passed in today
+// is filled and ticked; the rest are outlined, so the operator sees what is eaten and what is left.
 const mealLabel = m => m.begin && !m.name.endsWith(m.begin) ? `${m.name} ${m.begin}` : m.name; // Ночники 07:00 has it already
 function tplTags(p, list) {
-  const eaten = D.meals.map(m => [m, list.find(e => e.kind === "pass" && e.meal === m.key)]).filter(([, pass]) => pass);
-  if (!eaten.length) return '<span class="tpl-none">—</span>';
-  return `<span class="tpls">${eaten.map(([m, pass]) => {
-    const title = `${m.name} ${m.begin}–${m.end} · прошёл в ${hm(pass.ts)}`;
-    return `<span class="tpl ${mealCls(m.key)}" title="${esc(title)}">${esc(mealLabel(m))}</span>`;
+  if (!p.meals || !p.meals.length) return '<span class="tpl-none">—</span>';
+  return `<span class="tpls">${p.meals.map(k => {
+    const m = D.meals.find(x => x.key === k) || {name: k, begin: "", end: ""};
+    const pass = list.find(e => e.kind === "pass" && e.meal === k);
+    const title = `${m.name}${m.begin ? ` ${m.begin}–${m.end}` : ""} · ${pass ? "прошёл в " + hm(pass.ts) : "сегодня не проходил"}`;
+    return `<span class="tpl ${mealCls(k)}${pass ? " done" : ""}" title="${esc(title)}">${pass ? "✓ " : ""}${esc(mealLabel(m))}</span>`;
   }).join("")}</span>`;
 }
 
